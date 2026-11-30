@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 from app.development_cycle import active_claim, assert_trusted_checkout, initialize_run, load_policy, require_owner, set_status
 from app.development_policy import DevelopmentError, digest, periods, require, reserve, timestamp, validate_contract
 from app.development_runtime import GitHub, repository_lock, run
-from app.development_recovery import RequestFailure, latest_checks
+from app.development_recovery import RequestFailure, latest_checks, latest_required_checks
 from app.development_budget import budgeted, impact_from_diff, require_independent, superseded_deliveries
 from scripts.validate_development_delivery import github_gate
 from scripts.validate_project_task import primary_task_reference_from_pr_body
@@ -104,7 +104,17 @@ def delivery_lease(client: GitHub, events: list[dict], issue: int) -> dict:
     return lease
 
 
-def wait_for_ci(client: GitHub, policy: dict, pr: dict, issue: int, lease: dict, *, ready_at: str | None = None) -> bool:
+def waiting_for_ci(client, issue: int, pr: dict, lease: dict) -> dict:
+    head = pr["head"]["sha"]
+    receipt = {"event": "checkpoint", "stage": "waiting_ci", "issue": issue, "pr": pr["number"],
+               "key": f"waiting-ci:{lease['key']}:{head}", "head_sha": head, "claim_key": lease["key"],
+               "at": datetime.now(timezone.utc).isoformat(), "summary": "必要检查尚未完成；下次从同一 PR 继续"}
+    _append_once(client, receipt, client.events(issue), issue)
+    return receipt
+
+
+def wait_for_ci(client: GitHub, policy: dict, pr: dict, issue: int, lease: dict, *, ready_at: str | None = None,
+                previous_gate_id: int = 0, base_sha: str | None = None, only_ready_gate: bool = False) -> bool:
     deadline = min(time.monotonic() + policy.get("ci_wait_seconds", 900),
                    time.monotonic() + max(0, (datetime.fromisoformat(lease["lease_until"]) - datetime.now(timezone.utc)).total_seconds()
                                           - (120 if budgeted(policy) else 0)))
@@ -116,14 +126,24 @@ def wait_for_ci(client: GitHub, policy: dict, pr: dict, issue: int, lease: dict,
         checks = client.api(f"repos/{policy['repository']}/commits/{pr['head']['sha']}/check-runs?per_page=100")
         require(checks.get("total_count", 0) <= 100, "检查列表不完整")
         rows = [c for c in checks.get("check_runs", []) if c.get("head_sha") == pr["head"]["sha"]]
+        if previous_gate_id:
+            rows = [c for c in rows if c.get("name") != "project-task-gate" or int(c["id"]) > previous_gate_id]
         if ready_at:
             rows = [c for c in rows if c.get("name") != "project-task-gate" or not c.get("started_at")
                     or timestamp(c["started_at"]) >= timestamp(ready_at)]
+        if only_ready_gate:
+            from app.development_project_gate import is_ready_gate_check
+            rows = [c for c in rows if c.get("name") != "project-task-gate"
+                    or is_ready_gate_check(client, c, pr["number"], pr["head"]["sha"], base_sha)]
         status = latest_checks(rows, policy["required_checks"])
         if status == "failed":
+            latest = latest_required_checks(rows, policy["required_checks"])
+            failed = [{k: row.get(k) for k in ("name", "id", "details_url")} for row in latest.values()
+                      if row.get("status") == "completed" and row.get("conclusion") != "success"]
             event = {"event": "run_failed", "stage": "blocked", "issue": issue,
                      "key": f"ci-failed:{lease['key']}:{pr['head']['sha']}", "head_sha": pr["head"]["sha"],
-                     "reason": "ci_failed", "changed": False, "at": datetime.now(timezone.utc).isoformat(),
+                     "claim_key": lease["key"], "pr": pr["number"], "base_sha": base_sha,
+                     "failed_checks": failed, "reason": "ci_failed", "changed": False, "at": datetime.now(timezone.utc).isoformat(),
                      "summary": "当前提交必要检查失败，转入修复，不重复等待交付"}
             _append_once(client, event, client.events(issue), issue)
         require(status != "failed", "必要检查最新运行失败；保留PR并进入修复，不用旧成功覆盖")
@@ -131,10 +151,7 @@ def wait_for_ci(client: GitHub, policy: dict, pr: dict, issue: int, lease: dict,
             return True
         remaining = deadline - time.monotonic()
         if remaining <= policy.get("ci_poll_seconds", 30):
-            event = {"event": "checkpoint", "stage": "waiting_ci", "issue": issue,
-                     "key": f"waiting-ci:{lease['key']}:{pr['head']['sha']}", "head_sha": pr["head"]["sha"],
-                     "at": datetime.now(timezone.utc).isoformat(), "summary": "必要检查尚未完成；下次从同一PR继续"}
-            _append_once(client, event, client.events(issue), issue)
+            waiting_for_ci(client, issue, pr, lease)
             return False
         time.sleep(min(30, policy.get("ci_poll_seconds", 30), remaining))
 
@@ -154,9 +171,30 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
     events = client.events()
     claim_event = delivery_lease(client, events, result["issue"])
     ready_at = None
+    recovery = {}
+    history = client.events(result["issue"])
+    ci_failures = [e for e in history if e.get("event") == "run_failed" and e.get("reason") == "ci_failed"
+                   and e.get("head_sha") == head]
+    task = {"number": result["issue"], "contract_digest": result["contract_digest"],
+            "open_pr": {"number": number, "headRefOid": head, "headRefName": pr["head"]["ref"], "isDraft": pr["draft"]}}
+    failure_keys = set(claim_event.get("project_gate_failure_keys", []))
+    failure_keys.update(e.get("key") for e in ci_failures)
+    if budgeted(policy) and failure_keys:
+        from app.development_project_gate import project_gate_recovery, retry_project_gate
+        recovery = project_gate_recovery(client, task, history, base)
+        require(recovery.get("state") in {"retry", "pending", "recovered"}
+                and failure_keys.issubset(recovery.get("covered_failure_keys", [])),
+                "当前提交的历史 CI 失败缺少对应恢复证据，保留原 PR")
+        if recovery["state"] == "pending":
+            return waiting_for_ci(client, result["issue"], pr, claim_event)
+        if recovery["state"] == "retry":
+            require(claim_event.get("action") in {"review", "delivery"}, "本次认领不允许恢复 PR 交付")
+            retry_project_gate(client, task, recovery)
+            pr = client.api(f"repos/{policy['repository']}/pulls/{number}")
+            require(pr["state"] == "open" and pr["head"]["sha"] == head and client.main_sha() == base,
+                    "恢复操作期间 PR 或主分支变化，等待重新复核")
     if pr["draft"]:
         # 只有范围、独立复核、定向测试证据与当前有效租约均通过才能Ready。
-        history = client.events(result["issue"])
         require(any(e.get("event") == "checkpoint" and e.get("stage") == "tests_passed" and e.get("head_sha") == head
                     for e in history), "草稿缺少绑定当前提交的测试证据")
         ready_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -165,13 +203,23 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
         except RequestFailure:
             require(client.api(f"repos/{policy['repository']}/pulls/{number}").get("draft") is False,
                     "Ready结果不确定；先对账，不重复写入")
-    if not wait_for_ci(client, policy, pr, result["issue"], claim_event, ready_at=ready_at):
+    if not wait_for_ci(client, policy, pr, result["issue"], claim_event, ready_at=ready_at,
+                       previous_gate_id=recovery["blocker_job_id"] if recovery.get("state") == "retry" else 0,
+                       base_sha=base, only_ready_gate=recovery.get("action") in {"refresh_ready", "resume_ready"}):
         return {"event": "checkpoint", "stage": "waiting_ci", "issue": result["issue"], "pr": number}
     # 等待后重新核对正式授权和复核，不能用等待前的快照合并。
     pr = client.api(f"repos/{policy['repository']}/pulls/{number}")
     require(pr["head"]["sha"] == head and not pr["draft"], "PR已变化或恢复草稿")
     require(client.main_sha() == base, "主分支变化；重新复核后交付")
     result = github_gate(client, policy, pr, base, head)
+    if recovery:
+        task["open_pr"]["isDraft"] = pr["draft"]
+        verified = project_gate_recovery(client, task, client.events(result["issue"]), base)
+        if verified.get("state") == "pending":
+            return waiting_for_ci(client, result["issue"], pr, claim_event)
+        require(verified.get("state") == "recovered"
+                and failure_keys.issubset(verified.get("covered_failure_keys", [])),
+                "尚无当前版本的可信 PR 门禁成功回执，保留原 PR")
     events = client.events()
     delivery_lease(client, events, result["issue"])
     now = datetime.now(timezone.utc)
