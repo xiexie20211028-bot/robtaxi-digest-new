@@ -257,7 +257,7 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                         if task["ci_failed"]:
                             task["blocked_reason"] = "当前 PR 还有其他 CI 失败，等待分别核实"
                         elif recovery["state"] == "pending":
-                            task["blocked_reason"] = "已申请重新检查，等候当前 PR 的云端结果"
+                            task["blocked_reason"] = recovery.get("reason") or "已申请重新检查，等候当前 PR 的云端结果"
                     elif recovery.get("state") == "blocked":
                         task["blocked_reason"] = ("云端读盘未确认恢复。请管理员核对专用凭证，"
                                                   f"从 main 对 #{task['number']} 运行只读 postflight 校验")

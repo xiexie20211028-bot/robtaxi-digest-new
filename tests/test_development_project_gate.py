@@ -127,6 +127,28 @@ def test_unknown_post_result_cannot_repeat_after_restart(client, monkeypatch):
     assert len(client.history) == 1 and client.snapshot()["state"] == "pending"
 
 
+def test_interrupted_before_draft_needs_a_new_operator_probe(client, monkeypatch):
+    client.run["pull_requests"][0]["base"]["sha"] = "old"
+    recovery = client.snapshot()
+    original_api = client.api
+    def interrupt(path, **kwargs):
+        if path == "graphql":
+            raise DevelopmentError("interrupted before conversion")
+        return original_api(path, **kwargs)
+    monkeypatch.setattr(client, "api", interrupt)
+    with pytest.raises(DevelopmentError, match="interrupted"):
+        gate.retry_project_gate(client, client.task, recovery)
+    client.history[-1]["at"] = "2020-01-01T00:00:00Z"
+    waiting = client.snapshot()
+    assert waiting["state"] == "pending" and "#190" in waiting["reason"] and not client.posts
+    client.probe["run_attempt"] = 2
+    def new_probe_jobs(path, **kwargs):
+        return original_api(path.replace("attempts/2/jobs", "attempts/1/jobs"), **kwargs)
+    monkeypatch.setattr(client, "api", new_probe_jobs)
+    resumed = client.snapshot()
+    assert resumed["action"] == "refresh_ready" and resumed["evidence_key"] != recovery["evidence_key"]
+
+
 def test_new_product_failure_and_changed_pr_cannot_be_retried(client):
     recovery = client.snapshot()
     client.pr["head"]["sha"] = "changed"

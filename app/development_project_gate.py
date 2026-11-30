@@ -132,8 +132,14 @@ def project_gate_recovery(client, task: dict, history: list[dict], main_sha: str
             return {**common, "state": "pending", "evidence_key": reservations[-1]["key"]}
         return {**common, "state": "blocked", "evidence_key": f"project-check:{check['id']}"}
     key = f"project-gate-retry:{issue}:{head}:{probe['id']}:{probe['run_attempt']}"
-    if any(e.get("key") == key for e in reservations):
-        return {**common, "state": "pending", "evidence_key": key}
+    prior = next((e for e in reservations if e.get("key") == key), None)
+    if prior:
+        result = {**common, "state": "pending", "evidence_key": key}
+        age = (datetime.now(timezone.utc) - timestamp(prior["at"])).total_seconds()
+        if check["id"] == prior.get("job_id") and age >= client.policy.get("ci_wait_seconds", 900):
+            result["reason"] = (f"已预留重查，但 GitHub 仍只有原检查。请核对 PR #{pr['number']}，"
+                                f"确认请求未生效后，从 main 对 #{issue} 再做一次只读 postflight")
+        return result
     return {**common, "state": "retry", "action": "rerun_job" if current_base and not awaiting_ready else "refresh_ready",
             "evidence_key": key, "probe_id": probe["id"], "probe_attempt": probe["run_attempt"]}
 
