@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from .common import read_json, write_json
 from .health_loop import action_fingerprint
+from .health_evidence import FETCH_COUNT_SOURCES
 from .health_history import canonical_history, counts, observation_marker, pending_observations, parse_observations, validate_observation, required_recovery_runs
 from .development_policy import DevelopmentError, digest
 from .development_recovery import ReadAttemptsExhausted, RequestFailure
@@ -168,6 +169,10 @@ def _build_all_sync_operations(decision: dict[str, Any], official_state: dict[st
         )
         if action in {"verify", "close"} and not issue_number:
             raise SyncError(f"{action} 缺少正式工程 Issue")
+        if issue_number in FETCH_COUNT_SOURCES and (action in {"close", "verify"}
+                or (action == "create_task" and current.get("project_status") == "观察中")):
+            # 旧工程计划也不能抢先修改观察中任务；由生产验收统一判定完成或退修。
+            continue
         if action == "close":
             previous = _dict(current.get("latest_sync"))
             required = required_recovery_runs(issue_number, minimum=int(current.get("required_recovery_runs", 2)))
