@@ -1,7 +1,10 @@
 from pathlib import Path
 
+from app.common import read_jsonl, write_jsonl
 from app.fetch_structured import _extract_article_css, _extract_links_css, _extract_published_from_jsonld, fetch_structured_source
+from app.filter_relevance import main as filter_relevance
 from app.parse import _extract_date_from_html
+from app.source_config import load_source_config
 from app.site_rules import (
     extract_jsonld_date,
     extract_site_specific_published,
@@ -52,22 +55,49 @@ def test_miit_invalid_structured_record_rejects_listing_and_legacy_column() -> N
     )
 
 
-def test_extract_pony_official_blog_articles_without_navigation_or_pagination() -> None:
-    html = """
+def test_pony_newsroom_cards_reach_the_correct_digest_window(tmp_path, monkeypatch) -> None:
+    config_path = FIXTURES.parents[1] / "sources.json"
+    config, _ = load_source_config(config_path, "optimized")
+    source = next(s for s in config["sources"] if s["id"] == "pony_news_structured")
+    article = "https://blog.pony.ai/pony-ai-and-toyota-launch-fully-driverless-commercial-services-with-gen-7-bz4x-robotaxi/"
+    notice = "https://blog.pony.ai/statement-on-fraudulent-investment-schemes-misusing-the-pony-ai-name/"
+    article_title = "Pony.ai and Toyota Launch Fully Driverless Commercial Services with Gen-7 bZ4X Robotaxi"
+    notice_title = "Statement on Fraudulent Investment Schemes Misusing the Pony.ai Name"
+    html = f"""
     <main>
       <a href="https://blog.pony.ai">Pony.ai Blog</a>
-      <a class="gh-card-link" href="/robotaxi-expansion/">Robotaxi expansion</a>
+      <a class="group/newscard block max-w-full" href="{article}"><p>{article_title}</p></a>
+      <a class="group/newscard block max-w-full" href="{notice}"><p>{notice_title}</p></a>
       <a href="https://blog.pony.ai/page/2/">See all</a>
       <a href="#/portal/signup">Subscribe</a>
       <a href="https://x.com/PonyAI_tech">Social media</a>
+      <a class="group/newscard block" href="https://blog.pony.ai.example.org/unofficial/">Unofficial</a>
     </main>
     """
-    links = _extract_links_css(
-        "https://blog.pony.ai/",
-        html,
-        {"article_link": "a.gh-card-link"},
-    )
-    assert links == ["https://blog.pony.ai/robotaxi-expansion/"]
+    links = _extract_links_css(source["entry_urls"][0], html, source["selectors"])
+    assert links == [article, notice]
+    # 两条真实卡片进入同一份生产筛选配置，分别核对发文窗口和业务范围。
+    rows = [
+        {"source_id": source["id"], "link": links[0], "title": article_title,
+         "published_at_utc": "2026-11-16T04:00:40+00:00", "published_parse_status": "ok"},
+        {"source_id": source["id"], "link": links[1], "title": notice_title,
+         "published_at_utc": "2026-10-14T05:16:51+00:00", "published_parse_status": "ok"},
+    ]
+    for edition, kept, drops in (
+        ("2026-11-17", [article], {notice: "outside_window"}),
+        ("2026-10-15", [], {article: "outside_window", notice: "scope_gate_miss"}),
+        ("2026-12-01", [], {article: "outside_window", notice: "outside_window"}),
+    ):
+        write_jsonl(tmp_path / "in" / edition / "canonical_items.jsonl", rows)
+        monkeypatch.setattr("sys.argv", [
+            "filter_relevance", "--date", edition, "--profile", "optimized", "--sources", str(config_path),
+            "--in", str(tmp_path / "in"), "--out", str(tmp_path / "out"), "--report", str(tmp_path / "report"),
+            "--health-history", str(tmp_path / "health.json"),
+        ])
+        assert filter_relevance() == 0
+        output = tmp_path / "out" / edition
+        assert [row["link"] for row in read_jsonl(output / "filtered_items.jsonl")] == kept
+        assert {row["link"]: row["drop_reason"] for row in read_jsonl(output / "dropped_items.jsonl")} == drops
 
 
 def test_miit_article_css_extracts_con_time_when_meta_date_is_unavailable() -> None:
