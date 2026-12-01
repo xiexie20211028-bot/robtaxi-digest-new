@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from zoneinfo import ZoneInfo
 
+from .health_evidence import FETCH_COUNT_SOURCES
+
 BJ = ZoneInfo("Asia/Shanghai")
 SCHEMA = "robtaxi-execution-v1"
 RISK_LEVELS = ("Low", "Medium", "High")
@@ -262,19 +264,41 @@ def production_status(contract: dict, merge_sha: str, runs: list[dict]) -> str:
     """输入须由 GitHub/正常生产产物适配器验证；不能接受模型自行勾选。"""
     if not merge_sha:
         return "awaiting_merge"
+    count_source = FETCH_COUNT_SOURCES.get(contract.get("issue"))
+    if count_source and (contract["production"]["kind"] != "source" or contract["production"].get("source_id") != count_source):
+        return "observing"
     if contract["production"]["kind"] == "none":
         return "complete"
+    if count_source:
+        # GitHub 的同一 run 重跑会更换 attempt；只采用最新一次产物。
+        latest = {}
+        for run in runs:
+            previous = latest.get(run["id"])
+            if previous is None or run.get("attempt", 0) > previous.get("attempt", 0):
+                latest[run["id"]] = run
+        runs = list(latest.values())
     seen, successes = set(), 0
     for run in sorted(runs, key=lambda row: timestamp(row["created_at"])):
         if run["id"] in seen:
             continue
         seen.add(run["id"])
-        if run.get("event") != "schedule" or not run.get("contains_merge"):
+        if run.get("event") != "schedule":
+            continue
+        if not run.get("contains_merge"):
+            if count_source:
+                successes = 0
             continue
         source = contract["production"].get("source_id")
         if not run.get("artifacts_complete") or (source and source not in run.get("sources_executed", [])):
             successes = 0
             continue
+        if count_source:
+            count = run.get("fetched_items")
+            if type(count) is not int or count < 0:
+                successes = 0
+                continue
+            if count == 0:
+                return "requeue"
         if not run.get("acceptance_passed"):
             return "requeue"
         successes += 1

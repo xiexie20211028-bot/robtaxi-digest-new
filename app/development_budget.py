@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from .development_policy import require, timestamp, digest
+from .development_policy import require, timestamp, digest, production_status
+from .health_evidence import FETCH_COUNT_SOURCES
 
 BEIJING = timezone(timedelta(hours=8))
 ONE_OFF_TEST_START = datetime(2026, 11, 11, 16, 0, tzinfo=BEIJING)
@@ -172,8 +173,29 @@ def delivery_token(event: dict) -> str:
     return digest({k: event.get(k) for k in ("issue", "merge_sha", "contract_digest", "adoption_key")})
 
 
+def fetch_receipt_status(delivery: dict, event: dict) -> str | None:
+    """恢复中断操作时，仅复用绑定原交付、含实际计数的正式回执。"""
+    production = delivery.get("production") or {}
+    issue = delivery["issue"]
+    evidence = event.get("evidence")
+    if (issue not in FETCH_COUNT_SOURCES or production.get("source_id") != FETCH_COUNT_SOURCES[issue]
+            or event.get("issue") != issue or event.get("merge_sha") != delivery["merge_sha"]
+            or event.get("verifier") != "source_health_v1" or event.get("verifier_version") != 2
+            or not isinstance(evidence, list)):
+        return None
+    for row in evidence:
+        if (not isinstance(row, dict) or not str(row.get("id", "")).isdigit()
+                or type(row.get("attempt")) is not int or row["attempt"] < 1
+                or not row.get("created_at") or not row.get("commit_sha")
+                or (row.get("artifacts_complete") and not row.get("report_sha256"))):
+            return None
+    return production_status({"issue": issue, "production": production}, delivery["merge_sha"], evidence)
+
+
 def verification_matches(delivery: dict, event: dict) -> bool:
     if event.get("issue") != delivery.get("issue") or not delivery.get("issue") or event.get("merge_sha") != delivery.get("merge_sha"):
+        return False
+    if delivery.get("issue") in FETCH_COUNT_SOURCES and fetch_receipt_status(delivery, event) != "complete":
         return False
     if delivery.get("adoption_key"):
         return (event.get("event") == "historical_production_verified"

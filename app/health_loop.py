@@ -14,7 +14,7 @@ from typing import Any
 
 from .common import read_json, write_json
 from .development_policy import digest
-from .health_evidence import usable_health_report
+from .health_evidence import FETCH_COUNT_SOURCES, fetched_items, usable_health_report
 from .health_issue import build_incidents
 from .health_history import canonical_history, counts, make_observation, required_recovery_runs
 
@@ -185,6 +185,8 @@ def evaluate_health_loop(
         participated = bool(source_id) and (run_report is None or _source_participated(report, source_id))
         observation = make_observation(health, key=key, source=source_id, reason=reason_code,
                                        result="failed", severity=severity, participated=participated)
+        if FETCH_COUNT_SOURCES.get(old.get("engineering_issue")) == source_id:
+            observation["fetched_items"] = fetched_items(report, source_id)
         history = canonical_history([*_as_list(old.get("observations")), observation], as_of_run=run_id)
         calculated = counts(history)
         occurrence_count = calculated["occurrence_count"]
@@ -210,6 +212,10 @@ def evaluate_health_loop(
             action = "create_task"
         else:
             action = "observe"
+        observing_delivery = engineering_issue in FETCH_COUNT_SOURCES and old.get("lifecycle") == "observing"
+        if observing_delivery:
+            # 原始生产报告与合并版本由研发验收核验，再决定是否退修。
+            action, reopen = "observe", False
         active[key] = {
             "incident_key": key,
             "category": "source" if source_id else "delivery",
@@ -231,8 +237,7 @@ def evaluate_health_loop(
                 **run_evidence,
                 "source_participated": _source_participated(report, source_id),
             },
-            # 只要本轮仍有异常，原来的观察/关闭状态立即失效。
-            "lifecycle": "open",
+            "lifecycle": "observing" if observing_delivery else "open",
             "recovery_count": 0,
             "autofix_eligible": False,
             "autofix_block_reason": "阶段A只登记和验证，不自动修复代码",
@@ -259,6 +264,13 @@ def evaluate_health_loop(
         healthy = source_stat.get("status") in {"ok", "success", "healthy"}
         observation = make_observation(health, key=str(key), source=source, reason=str(old.get("reason_code", "")),
                                        result="healthy" if healthy else "unknown", severity="healthy", participated=True)
+        if old.get("engineering_issue") in FETCH_COUNT_SOURCES:
+            # 巡检只保存本轮事实；生产验收会核对交付身份和连续两份原始报告。
+            observation["fetched_items"] = fetched_items(report, source)
+            observations.append(observation)
+            active[str(key)].update(last_run_id=run_id, recovery_count=0,
+                                   observations=canonical_history([*_as_list(old.get("observations")), observation], as_of_run=run_id))
+            continue
         recovery_eligible = observation["valid"] and healthy and bool(old.get("engineering_issue")) and _valid_recovery_run(health, report, old)
         if recovery_eligible:
             observation["recovery_merge_sha"] = str(old.get("merged_commit", ""))

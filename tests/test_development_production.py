@@ -66,7 +66,8 @@ def test_collector_filters_non_adopted_and_manual_runs(monkeypatch):
     base = {"id": 1, "run_attempt": 1, "workflow_id": 22, "event": "schedule", "head_branch": "main",
             "created_at": "2026-09-24T03:00:00Z", "status": "completed", "head_sha": "c" * 40}
     runs = [base, {**base, "id": 2, "event": "workflow_dispatch"},
-            {**base, "id": 3, "head_sha": "d" * 40}, {**base, "id": 4, "workflow_id": 33}]
+            {**base, "id": 3, "head_sha": "d" * 40}, {**base, "id": 4, "workflow_id": 33},
+            {**base, "id": 5, "status": "in_progress"}]
     class Fake:
         def api(self, path):
             if "/compare/" in path:
@@ -214,3 +215,158 @@ def test_pilot_repairs_only_missing_control_receipt_without_new_production(monke
         reconcile_production(client, load_policy(), issue=69, apply=True)
     assert client.writes == ["control:production_verified"]
     assert client.control[0] == {k:v for k,v in original.items() if not k.startswith("_")}
+
+
+PONY = "pony_news_structured"
+
+
+def pony_client():
+    client = ProductionClient()
+    client.row["number"] = 190
+    contract = client.history[0]["contract"]
+    contract.update(issue=190, production={"kind": "source", "source_id": PONY, "checks": ["两次实际抓到内容"]})
+    client.history[1].update(issue=190, key="delivery:pony", contract_digest=digest(contract),
+                             production=contract["production"])
+    key = f"source:{PONY}:consecutive_empty_listing"
+    binding = {"name": "source_health_v1", "kind": "source", "source_id": PONY, "issue": 190,
+               "incident_key": key, "required_runs": 2}
+    queue = {"event": "health_queue_updated", "complete": True, "key": "health-proof", "production_run_id": "100",
+             "entries": [{"issue": 190, "source_id": PONY, "incident_key": key, "actionable": True}]}
+    client.control += [queue, {"event": "source_verifier_bound", "binding": binding,
+                               "key": f"source-verifier:{digest(binding)}", "health_queue_key": queue["key"],
+                               "production_run_id": queue["production_run_id"]}, client.history[1].copy()]
+    return client
+
+
+def pony_evidence(n, count, **changes):
+    return evidence(n, attempt=1, commit_sha="c" * 40, report_sha256="d" * 64, sources_executed=[PONY],
+                    fetched_items=count, **changes)
+
+
+@pytest.mark.parametrize(("counts", "expected"), [
+    ([6, 0], "requeue"), ([0, 0], "requeue"), ([1, 2], "complete"),
+    ([1, None, 2], "observing"), ([None, 1, 2], "complete"), ([1, False, 2], "observing"),
+])
+def test_pony_uses_fetched_items_and_ignores_old_receipts(monkeypatch, counts, expected):
+    from app.development_budget import pending_deliveries
+    client = pony_client()
+    delivery = client.history[1]
+    old = {**delivery, "event": "production_verified", "verifier": "source_health_v1", "verifier_version": 1,
+           "key": "loose-proof", "evidence": [evidence(1), evidence(2)]}
+    client.history.append(old)
+    client.control.append(old)
+    assert pending_deliveries(client.control) == [delivery]
+    rows = [pony_evidence(i, count) for i, count in enumerate(counts, 1)]
+    monkeypatch.setattr("app.development_cycle.assert_trusted_checkout", lambda _: "b" * 40)
+    monkeypatch.setattr("app.development_cycle.set_status", lambda c, n, s: client.row.update(status=s))
+    monkeypatch.setattr("app.development_production.collect_evidence", lambda *args: rows)
+    result = reconcile_production(client, load_policy(), apply=True)
+    assert result["results"][0]["status"] == expected
+    assert (client.row["state"] == "CLOSED") is (expected == "complete")
+    assert bool(pending_deliveries(client.control)) is (expected != "complete")
+    if expected == "observing":
+        assert client.writes == []
+        return
+    proof = client.control[-1]
+    assert proof["verifier_version"] == 2 and proof["key"].endswith(":v2")
+    assert [r["fetched_items"] for r in proof["evidence"]] == counts
+    # 中断后只有任务侧回执。重复执行保留原时间、运行编号及数量。
+    client.control.pop()
+    monkeypatch.setattr("app.development_production.collect_evidence", lambda *args: pytest.fail("中断后直接复核原先的两侧回执"))
+    client.row.update(status="观察中", state="OPEN")
+    assert reconcile_production(client, load_policy(), apply=True)["results"][0]["status"] == expected
+    assert client.control[-1] == proof
+
+
+@pytest.mark.parametrize(("value", "status", "expected"), [
+    (0, "ok", False), (1, "ok", True), (None, "ok", None), ("1", "ok", None),
+    (-1, "ok", None), (True, "ok", None), (1, "skipped", None), (2, "silent_dead", False),
+])
+def test_pony_requires_a_single_participating_row_with_numeric_count(value, status, expected):
+    c = pony_client().history[0]["contract"]
+    health = {"source_report": {"available": True}, "findings": []}
+    row = {"source_id": PONY, "status": status, "fetched_items": value, "selected_items": 0}
+    assert evaluate_report("source_health_v1", c, {"source_stats": [row]}, [], health) is expected
+    assert evaluate_report("source_health_v1", c, {"source_stats": [row, row]}, [], health) is None
+    assert evaluate_report("source_health_v1", c, {"source_stats": [row]}, [], None) is None
+
+
+def test_pony_requires_distinct_adopted_schedule_runs_and_latest_attempt():
+    from app.development_policy import production_status
+    c = pony_client().history[0]["contract"]
+    first = pony_evidence(1, 1)
+    second = pony_evidence(2, 2)
+    for extra in (dict(first, attempt=2), dict(second, event="workflow_dispatch"),
+                  dict(second, contains_merge=False), dict(second, artifacts_complete=False)):
+        assert production_status(c, "sha", [first, extra]) == "observing"
+    assert production_status(c, "sha", [first, dict(first, attempt=2, fetched_items=0), second]) == "requeue"
+    for gap in (dict(second, artifacts_complete=False), dict(second, contains_merge=False)):
+        assert production_status(c, "sha", [first, gap, pony_evidence(3, 3)]) == "observing"
+
+
+@pytest.mark.parametrize(("pending_id", "state"), [(2, "in_progress"), (3, "queued")])
+def test_pony_collector_preserves_pending_schedule_until_latest_attempt_finishes(monkeypatch, pending_id, state):
+    from app.development_policy import production_status
+
+    policy = load_policy()
+    c = pony_client().history[0]["contract"]
+    sha = "c" * 40
+    pr = {"merged_at": "2026-09-23T03:00:00Z", "merge_commit_sha": sha}
+    runs = [{"id": n, "run_attempt": 2 if n == pending_id else 1, "workflow_id": 22, "event": "schedule",
+             "head_branch": "main", "created_at": f"2026-09-{23+n}T03:00:00Z",
+             "head_sha": sha, "status": state if n == pending_id else "completed"} for n in (1, 2, 3)]
+
+    class Client:
+        def api(self, path):
+            if "/compare/" in path:
+                return {"status": "identical"}
+            return {"id": 22, "path": ".github/workflows/robtaxi-digest-pages.yml"}
+
+    def artifacts(client, run, items, prefix, filename):
+        assert run["status"] == "completed"
+        if filename == "run_report.json":
+            count = 0 if run["id"] == pending_id else 1
+            return {"source_stats": [{"source_id": PONY, "status": "ok", "fetched_items": count}]}, "report-hash"
+        return {"source_report": {"available": True, "sha256": "report-hash"}, "findings": [],
+                "run": {"github_run_id": run["id"], "github_run_attempt": run["run_attempt"], "commit_sha": sha,
+                        "repository": policy["repository"], "event_name": "schedule"}}, "health-hash"
+
+    monkeypatch.setattr("app.development_production.pages", lambda client, path, field: runs if field == "workflow_runs" else [])
+    monkeypatch.setattr("app.development_production.artifact_json", artifacts)
+    evidence = collect_evidence(Client(), policy, pr, c, "source_health_v1")
+    assert [row["id"] for row in evidence] == [1, 2, 3]
+    assert evidence[pending_id - 1]["attempt"] == 2
+    assert evidence[pending_id - 1]["artifacts_complete"] is False
+    assert production_status(c, sha, evidence) == "observing"
+
+    runs[pending_id - 1]["status"] = "completed"
+    evidence = collect_evidence(Client(), policy, pr, c, "source_health_v1")
+    assert production_status(c, sha, evidence) == "requeue"
+
+
+@pytest.mark.parametrize(("counts", "expected"), [([1, 2], "complete"), ([6, 0], "requeue")])
+def test_pony_historical_adoption_rechecks_legacy_proof_and_resumes_same_evidence(monkeypatch, counts, expected):
+    from app.development_budget import pending_deliveries
+    client = pony_client()
+    production = client.history[0]["contract"]["production"]
+    adoption = {"event": "historical_delivery_adopted", "issue": 190, "key": "adopted",
+                "facts": {"pr": 191, "merge_sha": "b" * 40, "head_sha": "c" * 40,
+                          "production": production, "remaining_scope": []}}
+    old = {"event": "historical_production_verified", "issue": 190, "key": "historical-verified:adopted",
+           "adoption_key": "adopted", "merge_sha": "b" * 40, "verifier": "source_health_v1", "verifier_version": 1}
+    client.history = [adoption, old]
+    client.control = [*client.control[:2], adoption.copy(), old.copy()]
+    monkeypatch.setattr("app.development_cycle.assert_trusted_checkout", lambda _: "b" * 40)
+    monkeypatch.setattr("app.development_cycle.set_status", lambda c, n, s: client.row.update(status=s))
+    monkeypatch.setattr("app.development_history.inspect_delivery", lambda *args: {
+        "merge_sha": "b" * 40, "head_sha": "c" * 40, "main_sha": "d" * 40})
+    monkeypatch.setattr("app.development_production.collect_evidence",
+                        lambda *args: [pony_evidence(i, count) for i, count in enumerate(counts, 1)])
+    assert pending_deliveries(client.control)[0]["adoption_key"] == "adopted"
+    assert reconcile_production(client, load_policy(), 190, apply=True)["results"][0]["status"] == expected
+    receipt = client.control.pop()
+    assert receipt["key"].endswith(":v2") and [r["fetched_items"] for r in receipt["evidence"]] == counts
+    monkeypatch.setattr("app.development_production.collect_evidence", lambda *a: pytest.fail("缺失一侧回执时无需等待新生产"))
+    assert reconcile_production(client, load_policy(), 190, apply=True)["results"][0]["status"] == expected
+    assert client.control[-1] == receipt
+    assert bool(pending_deliveries(client.control)) is (expected != "complete")
