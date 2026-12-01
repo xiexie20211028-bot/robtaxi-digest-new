@@ -64,6 +64,9 @@ def tested_replacement_for_gate(task: dict, release: dict, history: list[dict]) 
     old_head, new_head = failure.get("head_sha"), pr.get("headRefOid")
     if not old_head or not new_head or old_head == new_head:
         return False
+    from app.development_project_handoff import reviewed_replacement
+    if reviewed_replacement(task, release, failure, history):
+        return True
     reservation = next((e for e in reversed(history) if e.get("event") == "project_gate_retry_reserved"
                         and e.get("issue") == task["number"] and e.get("pr") == pr["number"]
                         and e.get("head_sha") == old_head and e.get("contract_digest") == contract
