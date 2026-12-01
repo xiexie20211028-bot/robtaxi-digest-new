@@ -27,6 +27,11 @@ def read_job_log(client, job: dict, *, failed_only: bool) -> str:
                           "--attempt", str(job["run_attempt"]), "--log-failed" if failed_only else "--log")
 
 
+def is_legacy_pony_failure(issue: int, pr: int, head: str, ci: dict, sealed: dict) -> bool:
+    return (issue == 190 and pr == 191 and head == PONY_HEAD and ci.get("key") == f"ci-failed:{PONY_CLAIM}:{head}"
+            and sealed.get("claim_key") == PONY_CLAIM and sealed.get("key") == f"run_failed:{PONY_CLAIM}:blocked:{head}")
+
+
 def read_failure_context(client, task: dict, history: list[dict]) -> dict:
     pr = task.get("open_pr") or {}
     number, head = task["number"], pr.get("headRefOid")
@@ -115,10 +120,7 @@ def read_failure_context(client, task: dict, history: list[dict]) -> dict:
                     or sealed.get("issue") != number or sealed.get("head_sha") != head
                     or sealed.get("changed") is not False or not sealed.get("key")):
                 continue
-            legacy = (number == 190 and head == PONY_HEAD and pr["number"] == 191
-                      and failure["key"] == f"ci-failed:{PONY_CLAIM}:{head}"
-                      and sealed.get("claim_key") == PONY_CLAIM
-                      and sealed["key"] == f"run_failed:{PONY_CLAIM}:blocked:{head}")
+            legacy = is_legacy_pony_failure(number, pr["number"], head, failure, sealed)
             if legacy or (sealed.get("cause_key") == failure["key"] and failure.get("claim_key")
                           and sealed.get("claim_key") == failure["claim_key"]):
                 covered.add(sealed["key"])

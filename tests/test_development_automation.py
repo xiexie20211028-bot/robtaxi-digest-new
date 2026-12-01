@@ -896,6 +896,125 @@ def test_replacement_head_requires_an_exact_old_gate_and_new_formal_test():
         assert not tested_replacement_for_gate(task, release, [failure, receipt, claim, {**test, **wrong}])
 
 
+@pytest.fixture
+def gate_repair(contract):
+    old_contract = {**contract, "issue": 190, "version": 2, "production": {"kind": "none", "checks": ["回放"]}}
+    revised_contract = {**old_contract, "version": 3}
+    old_digest, new_digest = digest(old_contract), digest(revised_contract)
+    old_head, new_head = "a" * 40, "b" * 40
+    task = {"number": 190, "open_pr": {"number": 191, "headRefOid": new_head}, "contract_digest": new_digest}
+    ci = {"event": "run_failed", "stage": "blocked", "reason": "ci_failed", "key": f"ci-failed:delivery:{old_head}",
+          "issue": 190, "pr": 191, "claim_key": "delivery", "head_sha": old_head, "changed": False,
+          "failed_checks": [{"name": "project-task-gate", "id": 42, "details_url": "https://example.org/job/42"}]}
+    failure = {"event": "run_failed", "stage": "blocked", "key": f"run_failed:delivery:blocked:{old_head}",
+               "issue": 190, "changed": False,
+               "run_id": "original", "claim_key": "delivery", "contract_digest": old_digest,
+               "head_sha": old_head, "cause_key": ci["key"]}
+    release = {"event": "task_released", "stage": "blocked", "key": "release:delivery", "issue": 190,
+               "run_id": "original", "claim_key": "delivery", "evidence_key": failure["key"], "evidence_digest": "health"}
+    claim = {"event": "task_claimed", "issue": 190, "contract_digest": old_digest}
+    review = {"event": "review", "key": "returned", "producer": "codex-scheduled", "verdict": "changes_requested",
+              "run_id": "review-run", "claim_key": "review", "head_sha": old_head, "base_sha": "c" * 40,
+              "contract_digest": old_digest, "evidence": ["真实文章在日刊过滤时丢失"]}
+    checkpoint = {"event": "checkpoint", "issue": 190, "run_id": "repair-run", "claim_key": "repair",
+                  "head_sha": new_head, "contract_digest": new_digest}
+    handoff = {"event": "task_released", "issue": 190, "evidence_digest": "health"}
+    rows = {
+        "ci": ci, "failure": failure, "release": release,
+        "review_claim": {**claim, "key": "review", "action": "review", "run_id": "review-run",
+                         "project_gate_failure_keys": [ci["key"], failure["key"]]},
+        "review": review,
+        "return": {**handoff, "key": "release:review", "stage": "changes_requested",
+                   "run_id": "review-run", "claim_key": "review", "evidence_key": "returned"},
+        "execution": {**claim, "action": "execute", "key": "repair", "run_id": "repair-run"},
+        "revision": {"event": "contract", "producer": "codex-scheduled", "key": f"contract:190:{new_digest}",
+                     "contract": revised_contract, "run_id": "repair-run", "claim_key": "repair"},
+        "test": {**checkpoint, "stage": "tests_passed", "key": "tested"},
+        "pr": {**checkpoint, "stage": "pr_created", "key": "updated"},
+        "handoff": {**handoff, "key": "release:repair", "stage": "waiting_review",
+                    "run_id": "repair-run", "claim_key": "repair", "evidence_key": "updated"},
+    }
+    for minute, row in enumerate(rows.values()):
+        row["at"] = f"2026-12-01T00:{minute:02}:00Z"
+    return task, rows
+
+
+def test_rejected_project_gate_review_hands_back_only_the_tested_replacement(gate_repair):
+    from app.development_cycle import tested_replacement_for_gate
+
+    task, rows = gate_repair
+    failure, release, review = rows["failure"], rows["release"], rows["review"]
+    old_head, new_head = failure["head_sha"], task["open_pr"]["headRefOid"]
+    old_digest = failure["contract_digest"]
+    assert tested_replacement_for_gate(task, release, list(rows.values()))
+
+    for name in ("ci", "review_claim", "review", "return", "execution", "revision", "test", "pr", "handoff"):
+        assert not tested_replacement_for_gate(task, release, [row for key, row in rows.items() if key != name]), name
+    for name, wrong in [
+        ("ci", {"pr": 192}), ("failure", {"changed": True}), ("failure", {"cause_key": "other-ci"}),
+        ("review_claim", {"project_gate_failure_keys": ["other"]}),
+        ("review", {"producer": "other"}), ("review", {"verdict": "approve"}), ("review", {"head_sha": new_head}),
+        ("return", {"evidence_key": "other-review"}), ("execution", {"action": "plan"}),
+        ("revision", {"claim_key": "different"}), ("revision", {"contract": {"issue": 190, "version": 2}}),
+        ("test", {"run_id": "older-run"}), ("test", {"at": review["at"]}),
+        ("pr", {"head_sha": old_head}), ("handoff", {"evidence_key": "older-pr"}),
+    ]:
+        history = [{**row, **wrong} if key == name else row for key, row in rows.items()]
+        assert not tested_replacement_for_gate(task, release, history), (name, wrong)
+
+    # 同一份执行说明下修代码也可接续。另一条失败即使来源摘要一致，仍须单独处理。
+    original_task = {**task, "contract_digest": old_digest}
+    original_plan = [{**row, "contract_digest": old_digest} if name in {"test", "pr"} else row
+                     for name, row in rows.items() if name != "revision"]
+    assert tested_replacement_for_gate(original_task, release, original_plan)
+    for head in (old_head, new_head):
+        later_failure = {**failure, "key": "unrelated-failure", "head_sha": head, "cause_key": "other-ci"}
+        later_release = {**release, "evidence_key": later_failure["key"], "at": "2026-12-02T10:10:00Z"}
+        assert not tested_replacement_for_gate(task, later_release, [*rows.values(), later_failure, later_release])
+
+
+@pytest.mark.parametrize(("day", "paused", "dependency", "new_ci_failure", "expected"), [
+    (1, False, False, False, None),
+    (2, False, False, False, "review"),
+    (2, True, False, False, None),
+    (2, False, True, False, None),
+    (2, False, False, True, "execute"),
+])
+def test_repaired_gate_preserves_daily_review_and_real_blockers(
+        gate_repair, monkeypatch, day, paused, dependency, new_ci_failure, expected):
+    from app.development_cycle import load_policy
+
+    repaired, rows = gate_repair
+    policy = load_policy()
+    client = GitHub(policy)
+    pr = {**repaired["open_pr"], "body": "Primary task: Refs #190", "createdAt": "2026-11-25T00:00:00Z"}
+    history = list(rows.values())
+    queue = {"event": "health_queue_updated", "complete": True, "production_run_id": "123",
+             "entries": [{"issue": 190, "actionable": True, "evidence_digest": "health"}]}
+    if new_ci_failure:
+        history.append({**rows["ci"], "key": "new-ci", "head_sha": pr["headRefOid"]})
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, day, 2, 30, tzinfo=timezone.utc)
+
+    monkeypatch.setattr("app.development_cycle.datetime", Clock)
+    monkeypatch.setattr(client, "tasks", lambda: [task(190, risk="High", status="待验证",
+        labels=[policy["labels"]["paused"]] if paused else [], blockers=[99] if dependency else [])])
+    monkeypatch.setattr(client, "pulls", lambda: [pr])
+    monkeypatch.setattr(client, "merged_pulls", lambda: [])
+    monkeypatch.setattr(client, "events", lambda issue=None: history if issue == 190 else [queue])
+    monkeypatch.setattr(client, "main_sha", lambda: "d" * 40)
+    monkeypatch.setattr(client, "changed_since", lambda *args: [])
+    monkeypatch.setattr("app.development_project_gate.project_gate_recovery", lambda *args: {})
+    result = snapshot(client, policy)
+    assert result["next_action"] == ({"kind": expected, "issue": 190} if expected else None)
+    assert result["tasks"][0]["ci_failed"] is new_ci_failure
+    if day == 1:
+        assert result["excluded"] == [{"issue": 190, "reason": "等待下一天独立复核"}]
+
+
 def test_ci_failure_note_links_only_to_machine_receipt_for_same_lease_pr_and_head(policy, contract):
     head = "b" * 40
     lease = {"event": "task_claimed", "issue": 69, "action": "delivery", "key": "lease",
