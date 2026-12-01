@@ -104,8 +104,9 @@ def collect_evidence(client, policy: dict, pr: dict, contract: dict, verifier: s
     evidence = []
     count_source = FETCH_COUNT_SOURCES.get(contract.get("issue"))
     for run in sorted(runs, key=lambda r: r["created_at"]):
+        completed = run.get("status") == "completed"
         if (run.get("event") != "schedule" or run.get("head_branch") != "main"
-                or run.get("workflow_id") != workflow["id"] or run.get("status") != "completed"
+                or run.get("workflow_id") != workflow["id"] or (not completed and not count_source)
                 or timestamp(run["created_at"]) < timestamp(pr["merged_at"])):
             continue
         comparison = client.api(f"{prefix}/compare/{pr['merge_commit_sha']}...{run['head_sha']}")
@@ -113,7 +114,8 @@ def collect_evidence(client, policy: dict, pr: dict, contract: dict, verifier: s
         row = {"id": run["id"], "attempt": run["run_attempt"], "created_at": run["created_at"],
                "event": "schedule", "contains_merge": contains_merge, "commit_sha": run["head_sha"],
                "artifacts_complete": False, "acceptance_passed": None, "sources_executed": []}
-        if not contains_merge:
+        if not contains_merge or not completed:
+            # 本次（含重跑）尚无正式产物时，保留位置，不能跨过它凑足连续两次。
             if count_source:
                 evidence.append(row)
             continue

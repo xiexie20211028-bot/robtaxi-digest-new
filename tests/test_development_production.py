@@ -66,7 +66,8 @@ def test_collector_filters_non_adopted_and_manual_runs(monkeypatch):
     base = {"id": 1, "run_attempt": 1, "workflow_id": 22, "event": "schedule", "head_branch": "main",
             "created_at": "2026-09-24T03:00:00Z", "status": "completed", "head_sha": "c" * 40}
     runs = [base, {**base, "id": 2, "event": "workflow_dispatch"},
-            {**base, "id": 3, "head_sha": "d" * 40}, {**base, "id": 4, "workflow_id": 33}]
+            {**base, "id": 3, "head_sha": "d" * 40}, {**base, "id": 4, "workflow_id": 33},
+            {**base, "id": 5, "status": "in_progress"}]
     class Fake:
         def api(self, path):
             if "/compare/" in path:
@@ -301,6 +302,46 @@ def test_pony_requires_distinct_adopted_schedule_runs_and_latest_attempt():
     assert production_status(c, "sha", [first, dict(first, attempt=2, fetched_items=0), second]) == "requeue"
     for gap in (dict(second, artifacts_complete=False), dict(second, contains_merge=False)):
         assert production_status(c, "sha", [first, gap, pony_evidence(3, 3)]) == "observing"
+
+
+@pytest.mark.parametrize(("pending_id", "state"), [(2, "in_progress"), (3, "queued")])
+def test_pony_collector_preserves_pending_schedule_until_latest_attempt_finishes(monkeypatch, pending_id, state):
+    from app.development_policy import production_status
+
+    policy = load_policy()
+    c = pony_client().history[0]["contract"]
+    sha = "c" * 40
+    pr = {"merged_at": "2026-09-23T03:00:00Z", "merge_commit_sha": sha}
+    runs = [{"id": n, "run_attempt": 2 if n == pending_id else 1, "workflow_id": 22, "event": "schedule",
+             "head_branch": "main", "created_at": f"2026-09-{23+n}T03:00:00Z",
+             "head_sha": sha, "status": state if n == pending_id else "completed"} for n in (1, 2, 3)]
+
+    class Client:
+        def api(self, path):
+            if "/compare/" in path:
+                return {"status": "identical"}
+            return {"id": 22, "path": ".github/workflows/robtaxi-digest-pages.yml"}
+
+    def artifacts(client, run, items, prefix, filename):
+        assert run["status"] == "completed"
+        if filename == "run_report.json":
+            count = 0 if run["id"] == pending_id else 1
+            return {"source_stats": [{"source_id": PONY, "status": "ok", "fetched_items": count}]}, "report-hash"
+        return {"source_report": {"available": True, "sha256": "report-hash"}, "findings": [],
+                "run": {"github_run_id": run["id"], "github_run_attempt": run["run_attempt"], "commit_sha": sha,
+                        "repository": policy["repository"], "event_name": "schedule"}}, "health-hash"
+
+    monkeypatch.setattr("app.development_production.pages", lambda client, path, field: runs if field == "workflow_runs" else [])
+    monkeypatch.setattr("app.development_production.artifact_json", artifacts)
+    evidence = collect_evidence(Client(), policy, pr, c, "source_health_v1")
+    assert [row["id"] for row in evidence] == [1, 2, 3]
+    assert evidence[pending_id - 1]["attempt"] == 2
+    assert evidence[pending_id - 1]["artifacts_complete"] is False
+    assert production_status(c, sha, evidence) == "observing"
+
+    runs[pending_id - 1]["status"] = "completed"
+    evidence = collect_evidence(Client(), policy, pr, c, "source_health_v1")
+    assert production_status(c, sha, evidence) == "requeue"
 
 
 @pytest.mark.parametrize(("counts", "expected"), [([1, 2], "complete"), ([6, 0], "requeue")])
