@@ -788,3 +788,134 @@ def test_entry_migration_is_bound_to_task_source_and_both_urls(source_id, issue)
                            (issue, {**before, "id": "other"}, {**after, "id": "other"})]:
         with pytest.raises(DevelopmentError):
             verify(task, old, new)
+
+
+@pytest.mark.parametrize("recovery,unknown_release,changed_main,paused,dependency,expected", [
+    ({}, False, False, False, False, None),
+    ({"state": "retry"}, False, False, False, False, "delivery"),
+    ({"state": "recovered"}, False, False, False, False, "delivery"),
+    ({"state": "pending"}, False, False, False, False, None),
+    ({"state": "blocked"}, False, False, False, False, None),
+    ({"state": "retry"}, True, False, False, False, None),
+    ({"state": "retry"}, False, True, False, False, "review"),
+    ({"state": "retry"}, False, False, True, False, None),
+    ({"state": "retry"}, False, False, False, True, None),
+])
+def test_pony_gate_recovery_selects_original_pr_without_releasing_other_blocks(
+        monkeypatch, contract, recovery, unknown_release, changed_main, paused, dependency, expected):
+    from app.development_cycle import load_policy
+    p = load_policy()
+    client = GitHub(p)
+    contract = {**contract, "issue": 190, "production": {"kind": "none", "checks": ["固定输入回放"]}}
+    head, base = "b" * 40, contract["base_sha"]
+    pr = {"number": 191, "body": "Primary task: Refs #190", "headRefOid": head,
+          "createdAt": "2026-01-01T00:00:00Z", "isDraft": False}
+    history = [{"event": "contract", "producer": "codex-scheduled", "contract": contract},
+               {"event": "review", "producer": "codex-scheduled", "head_sha": head, "base_sha": base,
+                "contract_digest": digest(contract), "verdict": "approve"},
+               {"event": "run_failed", "reason": "ci_failed", "key": "ci-failed", "head_sha": head},
+               {"event": "task_released", "stage": "blocked", "evidence_digest": digest(contract),
+                "evidence_key": "unknown" if unknown_release else "project-read-failure"}]
+    monkeypatch.setattr(client, "tasks", lambda: [task(190, status="待验证", risk="High",
+        labels=[p["labels"]["paused"]] if paused else [], blockers=[99] if dependency else [])])
+    monkeypatch.setattr(client, "pulls", lambda: [pr])
+    monkeypatch.setattr(client, "merged_pulls", lambda: [])
+    monkeypatch.setattr(client, "events", lambda issue=None: history if issue == 190 else [])
+    monkeypatch.setattr(client, "main_sha", lambda: "c" * 40 if changed_main else base)
+    monkeypatch.setattr(client, "changed_since", lambda *args: [])
+    calls = []
+    def gate(*args):
+        calls.append(args)
+        return {**recovery, "covered_failure_keys": ["ci-failed", "project-read-failure"]}
+    monkeypatch.setattr("app.development_project_gate.project_gate_recovery", gate)
+    state = snapshot(client, p)
+    assert state["next_action"] == ({"kind": expected, "issue": 190} if expected else None)
+    assert state["tasks"][0]["open_pr"]["number"] == 191
+    assert len(calls) == (0 if paused or dependency else 1)
+    if recovery.get("state") == "blocked":
+        assert "#190" in state["excluded"][0]["reason"] and "postflight" in state["excluded"][0]["reason"]
+
+
+def test_zoox_review_rejection_only_migrates_the_verified_release():
+    from app.development_cycle import LEGACY_REJECTED_REVIEW, released_for_review_changes
+    failure_key, review_key = next(iter(LEGACY_REJECTED_REVIEW.items()))
+    release = {"evidence_key": failure_key, "claim_key": "zoox-lease"}
+    failure = {"event": "run_failed", "key": failure_key, "changed": False, "claim_key": "zoox-lease",
+               "head_sha": "zoox-head", "run_id": "zoox-review-run", "contract_digest": "zoox-contract"}
+    review = {**failure, "event": "review", "key": review_key, "producer": "codex-scheduled",
+              "verdict": "changes_requested", "evidence": ["8 页仅 6 页有日期"]}
+    assert released_for_review_changes(release, [failure, review])
+    assert not released_for_review_changes({**release, "evidence_key": "other-failure"}, [failure, review])
+    assert not released_for_review_changes(release, [failure, {**review, "run_id": "new-run"}])
+    assert not released_for_review_changes(release, [failure, {**review, "verdict": "approve"}])
+
+
+def test_zoox_old_block_hands_original_pr_to_development_until_review_is_stale(monkeypatch, contract):
+    from app.development_cycle import LEGACY_REJECTED_REVIEW, load_policy
+    policy = load_policy()
+    client = GitHub(policy)
+    contract = {**contract, "issue": 58, "production": {"kind": "none", "checks": ["官网原样本回放"]}}
+    failure_key, review_key = next(iter(LEGACY_REJECTED_REVIEW.items()))
+    head = failure_key.rsplit(":", 1)[1]
+    failure = {"event": "run_failed", "changed": False, "head_sha": head, "run_id": "original",
+               "claim_key": "review-claim", "contract_digest": digest(contract), "key": failure_key}
+    review = {**failure, "event": "review", "key": review_key, "producer": "codex-scheduled",
+              "verdict": "changes_requested", "base_sha": contract["base_sha"], "evidence": ["6/8 页面有日期"]}
+    release = {"event": "task_released", "stage": "blocked", "evidence_key": failure_key,
+               "claim_key": "review-claim", "evidence_digest": digest(contract)}
+    history = [{"event": "contract", "producer": "codex-scheduled", "contract": contract}, review, failure, release]
+    pr = {"number": 185, "body": "Primary task: Refs #58", "headRefOid": head,
+          "createdAt": "2026-01-01T00:00:00Z", "isDraft": True}
+    monkeypatch.setattr(client, "tasks", lambda: [task(58, risk="High", status="开发中")])
+    monkeypatch.setattr(client, "pulls", lambda: [pr])
+    monkeypatch.setattr(client, "merged_pulls", lambda: [])
+    monkeypatch.setattr(client, "changed_since", lambda *args: [])
+    monkeypatch.setattr(client, "events", lambda issue=None: history if issue == 58 else [])
+    for main, expected in [(contract["base_sha"], "execute"), ("c" * 40, "review")]:
+        monkeypatch.setattr(client, "main_sha", lambda: main)
+        state = snapshot(client, policy)
+        assert state["next_action"] == {"kind": expected, "issue": 58}
+        assert state["tasks"][0]["open_pr"]["number"] == 185
+
+
+def test_replacement_head_requires_an_exact_old_gate_and_new_formal_test():
+    from app.development_cycle import tested_replacement_for_gate
+    task = {"number": 190, "open_pr": {"number": 191, "headRefOid": "new"}, "contract_digest": "plan"}
+    failure = {"event": "run_failed", "stage": "blocked", "key": "failed", "issue": 190, "head_sha": "old"}
+    release = {"evidence_key": "failed", "at": "2026-11-26T01:11:00Z"}
+    receipt = {"event": "project_gate_retry_reserved", "pr": 191, "head_sha": "old", "issue": 190,
+               "covered_failure_keys": ["failed"], "contract_digest": "plan", "at": "2026-12-01T00:30:00Z"}
+    claim = {"event": "task_claimed", "issue": 190, "action": "execute", "key": "repair",
+             "run_id": "repair-run", "contract_digest": "plan"}
+    test = {"event": "checkpoint", "stage": "tests_passed", "issue": 190, "contract_digest": "plan",
+            "head_sha": "new", "run_id": "repair-run", "claim_key": "repair", "at": "2026-12-02T02:00:00Z"}
+    assert tested_replacement_for_gate(task, release, [failure, receipt, claim, test])
+    for wrong in [{"covered_failure_keys": ["other"]}, {"pr": 192}, {"contract_digest": "other"}, {"head_sha": "another"}]:
+        assert not tested_replacement_for_gate(task, release, [failure, {**receipt, **wrong}, claim, test])
+    for wrong in [{"claim_key": "another"}, {"head_sha": "another"}, {"at": "2026-12-01T00:25:00Z"}]:
+        assert not tested_replacement_for_gate(task, release, [failure, receipt, claim, {**test, **wrong}])
+
+
+def test_ci_failure_note_links_only_to_machine_receipt_for_same_lease_pr_and_head(policy, contract):
+    head = "b" * 40
+    lease = {"event": "task_claimed", "issue": 69, "action": "delivery", "key": "lease",
+             "contract_digest": digest(contract), "lease_until": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()}
+    failure = {"event": "run_failed", "reason": "ci_failed", "claim_key": lease["key"], "issue": 69, "pr": 191,
+               "key": f"ci-failed:lease:{head}", "head_sha": head, "failed_checks": [{"name": "project-task-gate", "id": 10}]}
+    history = [lease, failure]
+    row = task(69, contract=contract, contract_digest=digest(contract), events=history, open_pr={"headRefOid": head, "number": 191})
+    state = {"main_sha": contract["base_sha"], "tasks": [row]}
+    payload = {"event": "run_failed", "stage": "blocked", "summary": "当前提交的总盘检查失败",
+               "head_sha": head, "changed": False, "cause_key": failure["key"]}
+    class Client:
+        def append(self, event, issue):
+            assert issue == 69
+            history.append(event)
+    for wrong in [{"cause_key": "ci-failed:another"}, {"head_sha": "c" * 40}, {"changed": True}]:
+        with pytest.raises(DevelopmentError, match="当前认领和提交"):
+            checkpoint(Client(), policy, state, 69, {**payload, **wrong})
+    failure["pr"] = 192
+    with pytest.raises(DevelopmentError, match="缺少"):
+        checkpoint(Client(), policy, state, 69, payload)
+    failure["pr"] = 191
+    assert checkpoint(Client(), policy, state, 69, payload)["cause_key"] == failure["key"]

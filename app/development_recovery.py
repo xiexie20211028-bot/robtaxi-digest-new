@@ -20,6 +20,10 @@ class RequestFailure(DevelopmentError):
         text = stderr.lower()
         status = re.search(r"(?:http[/\d.]*\s+|http\s*[:=]?\s*)([45]\d\d)", text)
         self.status = int(status[1]) if status else None
+        # gh run view 将日志接口的 404 换成固定文字，省略了 HTTP 状态码。
+        if (argv[:3] == ["gh", "run", "view"] and ("--log" in argv or "--log-failed" in argv)
+                and text.strip() in {"failed to get run log: log not found", "log not found"}):
+            self.status = 404
         if timed_out or "timeout" in text or "timed out" in text:
             self.category = "timeout"
         elif "rate limit" in text or self.status == 429:
@@ -120,18 +124,21 @@ class RecoveryBudget:
         self.save()
 
 
+def latest_required_checks(checks: list[dict], required: list[str]) -> dict[str, dict]:
+    """同一提交同名检查取最新可信记录，新排队的检查也必须覆盖旧结果。"""
+    latest = {}
+    for row in checks:
+        name = row.get("name")
+        if name in required and row.get("app", {}).get("slug") == "github-actions":
+            previous = latest.get(name, {})
+            if (int(row.get("id", 0)), row.get("started_at") or "") >= (
+                    int(previous.get("id", 0)), previous.get("started_at") or ""):
+                latest[name] = row
+    return latest
+
+
 def latest_checks(checks: list[dict], required: list[str]) -> str:
-    """每个必要名称只看可信Actions最新结果，旧绿不能遮住新pending。"""
-    pending = False
-    for name in required:
-        rows = [c for c in checks if c.get("name") == name and c.get("app", {}).get("slug") == "github-actions"]
-        if not rows:
-            pending = True
-            continue
-        # 新排队检查尚无started_at；不能因此落在旧成功之后。
-        current = max(rows, key=lambda c: (int(c.get("id", 0)), c.get("started_at") or ""))
-        if current.get("status") != "completed":
-            pending = True
-        elif current.get("conclusion") != "success":
-            return "failed"
-    return "pending" if pending else "success"
+    latest = latest_required_checks(checks, required)
+    if any(c.get("status") == "completed" and c.get("conclusion") != "success" for c in latest.values()):
+        return "failed"
+    return "success" if all(latest.get(name, {}).get("status") == "completed" for name in required) else "pending"
