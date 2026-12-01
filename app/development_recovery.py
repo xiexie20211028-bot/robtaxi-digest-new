@@ -20,6 +20,10 @@ class RequestFailure(DevelopmentError):
         text = stderr.lower()
         status = re.search(r"(?:http[/\d.]*\s+|http\s*[:=]?\s*)([45]\d\d)", text)
         self.status = int(status[1]) if status else None
+        # gh run view 将日志接口的 404 换成固定文字，省略了 HTTP 状态码。
+        if (argv[:3] == ["gh", "run", "view"] and ("--log" in argv or "--log-failed" in argv)
+                and text.strip() in {"failed to get run log: log not found", "log not found"}):
+            self.status = 404
         if timed_out or "timeout" in text or "timed out" in text:
             self.category = "timeout"
         elif "rate limit" in text or self.status == 429:

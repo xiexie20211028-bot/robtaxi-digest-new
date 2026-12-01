@@ -21,6 +21,12 @@ READ_ERROR = re.compile(
 )
 
 
+def read_job_log(client, job: dict, *, failed_only: bool) -> str:
+    # 只传 job ID 时，gh 仍默认下载整条运行最新一次的日志包。
+    return client.gh_read("run", "view", "--repo", client.repo, "--job", str(job["id"]),
+                          "--attempt", str(job["run_attempt"]), "--log-failed" if failed_only else "--log")
+
+
 def read_failure_context(client, task: dict, history: list[dict]) -> dict:
     pr = task.get("open_pr") or {}
     number, head = task["number"], pr.get("headRefOid")
@@ -76,10 +82,10 @@ def read_failure_context(client, task: dict, history: list[dict]) -> dict:
             job = client.api(f"{prefix}/actions/jobs/{job_id}")
             failed_steps = [s.get("name") for s in job.get("steps", []) if s.get("conclusion") == "failure"]
             valid = (job.get("id") == job_id and job.get("run_id") == run["id"] and job.get("name") == GATE
+                     and type(job.get("run_attempt")) is int and job["run_attempt"] > 0
                      and job.get("conclusion") == "failure" and failed_steps == [VERIFY_STEP])
             if valid:
-                log = client.gh_read("run", "view", str(run["id"]), "--repo", client.repo,
-                                     "--job", str(job_id), "--log-failed")
+                log = read_job_log(client, job, failed_only=True)
                 step = f"{GATE}\t{VERIFY_STEP}\t"
                 valid = any(line.startswith(step) and READ_ERROR.fullmatch(line[len(step):])
                             for line in log.splitlines())

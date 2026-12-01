@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timezone
 
 from app.development_policy import require, timestamp
-from app.development_project_checks import GATE, VERIFY_STEP, WORKFLOW, WORKFLOW_PATH, read_failure_context
+from app.development_project_checks import GATE, VERIFY_STEP, WORKFLOW, WORKFLOW_PATH, read_failure_context, read_job_log
 from app.development_recovery import RequestFailure
 
 RESERVATION = "project_gate_retry_reserved"
@@ -52,6 +52,7 @@ def _successful_probe(client, issue: int, main_sha: str, failed_at: str) -> dict
             or run.get("repository", {}).get("full_name") != client.repo
             or run.get("head_repository", {}).get("full_name") != client.repo
             or run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main"
+            or type(run.get("run_attempt")) is not int or run["run_attempt"] < 1
             or not run.get("head_sha") or run.get("conclusion") != "success"
             or run.get("status") != "completed" or not run.get("updated_at")
             or timestamp(run["updated_at"]) <= timestamp(failed_at)):
@@ -67,10 +68,11 @@ def _successful_probe(client, issue: int, main_sha: str, failed_at: str) -> dict
     if jobs.get("total_count") != 1 or len(jobs.get("jobs", [])) != 1:
         return {}
     job, = jobs["jobs"]
-    if (job.get("name") != GATE or job.get("conclusion") != "success"
+    if (job.get("run_id") != run["id"] or type(job.get("run_attempt")) is not int or job["run_attempt"] != run["run_attempt"]
+            or job.get("name") != GATE or job.get("conclusion") != "success"
             or not any(s.get("name") == VERIFY_STEP and s.get("conclusion") == "success" for s in job.get("steps", []))):
         return {}
-    log = client.gh_read("run", "view", str(run["id"]), "--repo", client.repo, "--job", str(job["id"]), "--log")
+    log = read_job_log(client, job, failed_only=False)
     step = f"{GATE}\t{VERIFY_STEP}\t"
     for line in log.splitlines():
         if not line.startswith(step):

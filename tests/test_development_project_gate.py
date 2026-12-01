@@ -27,7 +27,7 @@ class Client:
         self.pr = {"state": "open", "merged": False, "draft": False, "node_id": "pr-node",
                    "head": {"sha": "head", "repo": repo, "ref": "codex/development-190"},
                    "base": {"sha": "main", "ref": "main"}}
-        self.job = {"id": 65, "name": gate.GATE, "conclusion": "success",
+        self.job = {"id": 65, "run_id": 91, "run_attempt": 1, "name": gate.GATE, "conclusion": "success",
                     "steps": [{"name": gate.VERIFY_STEP, "conclusion": "success"}]}
         self.log = ('project-task-gate\tVerify Project task governance\t'
                     '2026-12-01T01:10:00.1234567Z {"issue": 190, "phase": "postflight", "status": "待验证"}')
@@ -66,7 +66,8 @@ class Client:
         self.history.append(event)
 
     def gh_read(self, *args):
-        assert args == ("run", "view", "91", "--repo", self.repo, "--job", "65", "--log")
+        assert args == ("run", "view", "--repo", self.repo, "--job", "65",
+                        "--attempt", str(self.probe["run_attempt"]), "--log")
         return self.log
 
     def gh(self, *args):
@@ -84,7 +85,8 @@ def client(monkeypatch):
     return client
 
 
-@pytest.mark.parametrize("change", ["newer_red", "old", "fork", "other_issue", "echo", "bad_step", "changed_project"])
+@pytest.mark.parametrize("change", ["newer_red", "old", "fork", "other_issue", "echo", "bad_step",
+                                    "other_attempt", "other_run", "changed_project"])
 def test_probe_requires_trusted_success_and_exact_read(client, change):
     if change == "newer_red":
         client.probe["conclusion"] = "failure"
@@ -98,6 +100,10 @@ def test_probe_requires_trusted_success_and_exact_read(client, change):
         client.log = client.log.replace("Z {", "Z echo {")
     elif change == "bad_step":
         client.job["steps"][0]["conclusion"] = "skipped"
+    elif change == "other_attempt":
+        client.job["run_attempt"] = 2
+    elif change == "other_run":
+        client.job["run_id"] = 92
     else:
         client.probe["head_sha"] = "old"
         client.comparison["files"] = [{"filename": ".github/robtaxi-project-governance.json"}]
@@ -142,6 +148,7 @@ def test_interrupted_before_draft_needs_a_new_operator_probe(client, monkeypatch
     waiting = client.snapshot()
     assert waiting["state"] == "pending" and "#190" in waiting["reason"] and not client.posts
     client.probe["run_attempt"] = 2
+    client.job["run_attempt"] = 2
     def new_probe_jobs(path, **kwargs):
         return original_api(path.replace("attempts/2/jobs", "attempts/1/jobs"), **kwargs)
     monkeypatch.setattr(client, "api", new_probe_jobs)
@@ -159,13 +166,18 @@ def test_new_product_failure_and_changed_pr_cannot_be_retried(client):
     assert client.snapshot() == {}
 
 
-def test_expired_log_holds_one_pr_but_credentials_failure_propagates(client, monkeypatch):
+@pytest.mark.parametrize("message", ["HTTP 410", "failed to get run log: log not found", "log not found"])
+def test_expired_log_holds_only_its_pr(client, monkeypatch, message):
     def missing(*_):
-        raise gate.RequestFailure(["gh", "run", "view"], "HTTP 410", 1, 0.1)
+        raise gate.RequestFailure(["gh", "run", "view", "--job", "45", "--attempt", "1", "--log-failed"], message, 1, 0.1)
     monkeypatch.setattr(gate, "read_failure_context", missing)
     assert client.snapshot()["state"] == "unverified"
+
+
+@pytest.mark.parametrize("message", ["HTTP 403", "unexpected failure"])
+def test_permission_and_unknown_errors_propagate(client, monkeypatch, message):
     def denied(*_):
-        raise gate.RequestFailure(["gh", "api"], "HTTP 403", 1, 0.1)
+        raise gate.RequestFailure(["gh", "run", "view", "--job", "45", "--attempt", "1", "--log-failed"], message, 1, 0.1)
     monkeypatch.setattr(gate, "read_failure_context", denied)
     with pytest.raises(gate.RequestFailure):
         client.snapshot()
