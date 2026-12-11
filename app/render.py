@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .common import now_beijing, parse_datetime, read_jsonl, tokenize
+from .common import now_beijing, parse_datetime, read_jsonl
+from .digest_identity import event_facts, publisher_key, same_event
+from .industry_agent.verifier import build_domain_registry
+from .provenance import counts_text, label as route_label, merge, route_key
 from .report import METHOD_LABELS, METHOD_ORDER, empty_method_breakdown, empty_stage_funnel, load_or_init, mark_stage, patch_report, report_path
 from .quality_metrics import current_quality_metrics, update_quality_metrics_history
 from .source_config import PROFILE_NAMES, load_source_config
@@ -97,41 +100,30 @@ def _infer_event_region(item: dict[str, Any]) -> str:
     return region
 
 
-def _dedupe_by_title(items: list[dict[str, Any]], threshold: float = 0.45) -> list[dict[str, Any]]:
-    if len(items) <= 1:
-        return items
-    work = sorted(items, key=lambda x: str(x.get("published_at_utc", "")), reverse=True)
-    work = sorted(
-        work,
-        key=lambda x: (
-            -int(x.get("importance", 3)),
-            -EVIDENCE_RANK.get(str(x.get("evidence_type", "general_media")), 0),
+def _dedupe_events(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ranked = sorted(
+        items,
+        key=lambda item: (
+            EVIDENCE_RANK.get(str(item.get("evidence_type", "general_media")), 0),
+            int(item.get("importance", 3)),
+            int(item.get("relevance_score", 0)),
+            str(item.get("published_at_utc", "")),
+            str(item.get("id") or item.get("canonical_url") or item.get("link") or item.get("title_zh") or ""),
         ),
+        reverse=True,
     )
-    kept: list[dict[str, Any]] = []
-    kept_token_sets: list[set[str]] = []
-    for item in work:
-        title = str(item.get("title_zh", ""))
-        tokens = set(tokenize(title))
-        if not tokens:
-            kept.append(item)
-            kept_token_sets.append(tokens)
-            continue
-        is_dup = False
-        for index, prev_tokens in enumerate(kept_token_sets):
-            if not prev_tokens:
-                continue
-            intersection = len(tokens & prev_tokens)
-            union = len(tokens | prev_tokens)
-            if union > 0 and intersection / union >= threshold:
-                from .provenance import merge
-                merge(kept[index], item)
-                is_dup = True
-                break
-        if not is_dup:
-            kept.append(item)
-            kept_token_sets.append(tokens)
-    return kept
+    clusters: list[tuple[dict[str, Any], list[dict[str, str]]]] = []
+    for item in ranked:
+        facts = event_facts(item)
+        # 与组内每篇都相符，避免地点或阶段未知的稿件桥接不同事件。
+        group = next((group for group in clusters if all(same_event(facts, member) for member in group[1])), None)
+        if group is None:
+            clusters.append((item.copy(), [facts]))
+        else:
+            representative, members = group
+            merge(representative, item)
+            members.append(facts)
+    return [representative for representative, _ in clusters]
 
 
 def _classify_topic(item: dict[str, Any]) -> str:
@@ -145,7 +137,9 @@ def _classify_topic(item: dict[str, Any]) -> str:
     return "Robotaxi"
 
 
-def select_digest_items(items: list[dict[str, Any]], defaults: dict[str, Any]) -> list[dict[str, Any]]:
+def select_digest_items(
+    items: list[dict[str, Any]], defaults: dict[str, Any], *, config: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """按证据、去重、公司/信源限额和地区软均衡选出最终简报。"""
     top_n = max(1, int(defaults.get("top_n", 12)))
     company_cap = max(1, int(defaults.get("per_company_cap", 2)))
@@ -153,7 +147,18 @@ def select_digest_items(items: list[dict[str, Any]], defaults: dict[str, Any]) -
     discovery_cap = max(0, math.floor(top_n * float(defaults.get("discovery_direct_share_cap", 0.25))))
     region_cap = max(1, math.floor(top_n * float(defaults.get("region_soft_max_share", 0.60))))
 
-    candidates = _dedupe_by_title(items)
+    config = config or {}
+    alias_to_id, valid_ids, sorted_aliases = _build_company_lookup(config.get("companies", []))
+    pool = [
+        {
+            **item,
+            "company_id": _infer_company_id(item, alias_to_id, valid_ids, sorted_aliases)
+            if valid_ids else item.get("company_id", "other"),
+            "region": _infer_event_region(item),
+        }
+        for item in items
+    ]
+    candidates = _dedupe_events(pool)
     candidates = sorted(candidates, key=lambda row: str(row.get("published_at_utc", "")), reverse=True)
     candidates = sorted(
         candidates,
@@ -170,16 +175,19 @@ def select_digest_items(items: list[dict[str, Any]], defaults: dict[str, Any]) -
     source_counts: Counter[str] = Counter()
     region_counts: Counter[str] = Counter()
     discovery_count = 0
+    domains = build_domain_registry(config)
+    names = {value["publisher"].strip().casefold(): value["publisher"].casefold() for value in domains.values()}
+    publishers = {id(item): publisher_key(item, domains, names) for item in candidates}
 
     def can_add(item: dict[str, Any], enforce_region: bool) -> bool:
         nonlocal discovery_count
         company = str(item.get("company_id", "other"))
-        source_id = str(item.get("source_id", ""))
+        publisher = publishers[id(item)]
         role = str(item.get("source_role", "secondary"))
         region = str(item.get("region", "foreign"))
         if company not in {"", "other"} and company_counts[company] >= company_cap:
             return False
-        if source_id and source_counts[source_id] >= source_cap:
+        if source_counts[publisher] >= source_cap:
             return False
         if role in {"search_discovery", "social_discovery"} and discovery_count >= discovery_cap:
             return False
@@ -195,9 +203,7 @@ def select_digest_items(items: list[dict[str, Any]], defaults: dict[str, Any]) -
         company = str(item.get("company_id", "other"))
         if company not in {"", "other"}:
             company_counts[company] += 1
-        source_id = str(item.get("source_id", ""))
-        if source_id:
-            source_counts[source_id] += 1
+        source_counts[publishers[id(item)]] += 1
         region_counts[str(item.get("region", "foreign"))] += 1
         if str(item.get("source_role", "secondary")) in {"search_discovery", "social_discovery"}:
             discovery_count += 1
@@ -224,8 +230,6 @@ def select_digest_items(items: list[dict[str, Any]], defaults: dict[str, Any]) -
             add(item)
     return selected
 
-
-from .provenance import label as route_label, route_key, counts_text
 
 def render_item_card(item: dict[str, Any]) -> str:
     published = parse_datetime(str(item.get("published_at_utc", ""))).astimezone(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M")
@@ -646,19 +650,9 @@ def main() -> int:
     brief_items = read_jsonl(in_file)
     cfg, active_profile = load_source_config(Path(args.sources).expanduser().resolve(), args.profile)
     defaults = cfg.get("defaults", {}) if isinstance(cfg, dict) else {}
-    top_n = int(defaults.get("top_n", 12))
     source_health_top_n = int(defaults.get("source_health_top_n", 20))
 
-    brief_items = sorted(brief_items, key=lambda x: str(x.get("published_at_utc", "")), reverse=True)
-    pool = brief_items
-
-    companies = cfg.get("companies", []) if isinstance(cfg, dict) else []
-    alias_to_id, valid_ids, sorted_aliases = _build_company_lookup(companies)
-    for item in pool:
-        item["company_id"] = _infer_company_id(item, alias_to_id, valid_ids, sorted_aliases)
-        item["region"] = _infer_event_region(item)
-
-    all_items = select_digest_items(pool, defaults)
+    all_items = select_digest_items(brief_items, defaults, config=cfg)
 
     domestic_count = len([x for x in all_items if str(x.get("region", "")).lower() == "domestic"])
     foreign_count = len([x for x in all_items if str(x.get("region", "")).lower() == "foreign"])
