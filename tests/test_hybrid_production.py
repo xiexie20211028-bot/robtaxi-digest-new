@@ -23,7 +23,7 @@ from app.notify_feishu import build_message as feishu_message
 from app.notify_wecom import build_message as wecom_message
 from app.parse import canonicalize_row, main as parse_main
 from app.provenance import counts_text, merge_objects
-from app.render import _dedupe_by_title, build_html
+from app.render import _dedupe_events, build_html
 from app.source_config import load_source_config
 from app.summarize import dedupe_l3
 from test_industry_agent import FakePageReader, _candidate
@@ -272,7 +272,7 @@ def test_route_union_survives_url_title_and_event_clustering(reverse):
     inputs = [a, b][:: -1 if reverse else 1]
     clustered, _ = dedupe_l3(copy.deepcopy(inputs))
     assert len(clustered) == 1 and clustered[0]["discovery_routes"] == ["agent", "legacy"]
-    rendered = _dedupe_by_title(copy.deepcopy(inputs))
+    rendered = _dedupe_events(copy.deepcopy(inputs))
     assert len(rendered) == 1 and rendered[0]["discovery_routes"] == ["agent", "legacy"]
     raw = {"source_id": "news", "source_name": "媒体", "source_type": "rss", "region": "domestic",
            "url": URL, "payload": {"title": pony()["title"], "published": "2026-09-24T03:00:00+00:00", "link": URL}}
