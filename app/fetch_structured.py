@@ -11,7 +11,9 @@ from bs4 import BeautifulSoup
 
 from .common import article_node_text, clean_article_text, clean_text, http_get_bytes, http_get_last_modified, parse_datetime_with_status
 from .site_rules import (
+    extract_site_specific_links,
     extract_site_specific_published,
+    extract_zoox_article,
     is_invalid_structured_record,
     normalize_site_specific_record,
     prefilter_structured_links,
@@ -140,11 +142,14 @@ def _extract_article_css(
 
     content_nodes = soup.select(content_selector)
     content = "\n".join(text for node in content_nodes if (text := article_node_text(node)))
-    if not content:
+    published = ""
+    if source_id == "zoox_news_structured":
+        article_body, published = extract_zoox_article(html_text, article_url)
+        content = clean_article_text(article_body) or content
+    elif not content:
         content = article_node_text(soup)
 
     date_node = soup.select_one(date_selector)
-    published = ""
     if source_id in {"unece_vehicle_regulations_structured", "govuk_automated_passenger_services_structured"}:
         candidate, _ = extract_site_specific_published(source_id, html_text, article_url)
         if candidate:
@@ -384,7 +389,10 @@ def fetch_structured_source(
                 article_links.extend(_extract_links_sitemap(data))
             else:
                 html_text = data.decode("utf-8", errors="ignore")
-                article_links.extend(_extract_links_css(list_url, html_text, selectors))
+                discovered = _extract_links_css(list_url, html_text, selectors)
+                if not discovered:
+                    discovered = extract_site_specific_links(str(source.get("id", "")).strip(), html_text, list_url)
+                article_links.extend(discovered)
             request_success_count += 1
         except Exception as exc:
             last_err = str(exc)
