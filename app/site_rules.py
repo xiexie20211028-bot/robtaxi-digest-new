@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -190,25 +191,65 @@ def prefilter_structured_links(source_id: str, links: list[str]) -> list[str]:
     return [link for _, link in kept]
 
 
-def extract_site_specific_links(source_id: str, html: str, list_url: str) -> list[str]:
-    """Extract links from official listing data when a site does not render anchors."""
-    parsed = urlparse(list_url)
-    host = (parsed.netloc or "").lower()
-    if source_id != "zoox_news_structured" or (host != "zoox.com" and not host.endswith(".zoox.com")):
-        return []
-
+def _zoox_page_content(html: str) -> dict[str, Any]:
     match = re.search(
         r'<script\b[^>]*\bid=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
         html,
         flags=re.IGNORECASE | re.DOTALL,
     )
     if not match:
-        return []
+        return {}
     try:
         payload = json.loads(match.group(1))
-        articles = payload["props"]["pageProps"]["content"]["articles"]
+        content = payload["props"]["pageProps"]["content"]
     except (KeyError, TypeError, json.JSONDecodeError):
+        return {}
+    return content if isinstance(content, dict) else {}
+
+
+def _zoox_text(node: Any) -> str:
+    if not isinstance(node, dict):
+        return ""
+    if node.get("type") == "span":
+        value = node.get("value")
+        return value if isinstance(value, str) else ""
+    children = node.get("children")
+    if not isinstance(children, list):
+        return ""
+    separator = "\n" if node.get("type") in {"root", "list", "listItem"} else ""
+    return separator.join(_zoox_text(child) for child in children)
+
+
+def extract_zoox_article(html: str, url: str) -> tuple[str, str]:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if host != "zoox.com" and not host.endswith(".zoox.com"):
+        return "", ""
+    article = _zoox_page_content(html).get("journalArticle")
+    if not isinstance(article, dict) or not article.get("slug") or parsed.path.rstrip("/") != f"/journal/{article['slug']}":
+        return "", ""
+    # 仅取本篇正文，排除页面菜单、底部固定文案及相关文章。
+    try:
+        document = article["richText"]["content"]["value"]["document"]
+    except (KeyError, TypeError):
+        document = None
+    body = _zoox_text(document).strip()
+    day = article.get("articleDate")
+    if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        try:
+            return body, date.fromisoformat(day).isoformat()
+        except ValueError:
+            pass
+    return body, ""
+
+
+def extract_site_specific_links(source_id: str, html: str, list_url: str) -> list[str]:
+    """从 Zoox 官方列表的页面数据读取文章链接。"""
+    host = urlparse(list_url).hostname or ""
+    if source_id != "zoox_news_structured" or (host != "zoox.com" and not host.endswith(".zoox.com")):
         return []
+
+    articles = _zoox_page_content(html).get("articles")
     if not isinstance(articles, list):
         return []
 
@@ -217,7 +258,10 @@ def extract_site_specific_links(source_id: str, html: str, list_url: str) -> lis
     for article in articles:
         if not isinstance(article, dict):
             continue
-        slug = str(article.get("slug", "")).strip().lower()
+        slug = article.get("slug")
+        if not isinstance(slug, str):
+            continue
+        slug = slug.strip().lower()
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
             continue
         link = urljoin(list_url, f"/journal/{slug}")

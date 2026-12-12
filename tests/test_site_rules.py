@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from app.fetch_structured import _extract_article_css, _extract_links_css, _extract_published_from_jsonld, fetch_structured_source
@@ -6,6 +7,7 @@ from app.site_rules import (
     extract_jsonld_date,
     extract_site_specific_links,
     extract_site_specific_published,
+    extract_zoox_article,
     is_invalid_structured_record,
     normalize_site_specific_record,
     prefilter_structured_links,
@@ -94,6 +96,7 @@ def test_extract_zoox_links_from_next_data_when_anchors_are_absent() -> None:
         {"slug":"atlanta-expansion-robotaxi"},
         {"slug":"zoox-uber-partnership"},
         {"slug":"../not-allowed"},
+        {"slug":null},
         {"slug":""}
       ]}}}}
     </script>
@@ -108,6 +111,23 @@ def test_extract_zoox_links_fails_closed_for_bad_or_unrelated_data() -> None:
     assert extract_site_specific_links("zoox_news_structured", malformed, "https://zoox.com/journal/") == []
     assert extract_site_specific_links("waymo_blog_structured", malformed, "https://zoox.com/journal/") == []
     assert extract_site_specific_links("zoox_news_structured", malformed, "https://example.com/journal/") == []
+
+
+def test_zoox_article_date_uses_only_the_current_article() -> None:
+    for slug, day in (("ai-in-self-driving-cars", "2026-09-30"), ("how-do-self-driving-cars-work", "2026-09-11")):
+        url = f"https://zoox.com/journal/{slug}"
+        paragraph = {"type": "paragraph", "children": [{"type": "span", "value": "Vehicle testing in Las Vegas."}]}
+        doc = {"type": "root", "children": [paragraph]}
+        article = {"slug": slug, "articleDate": day, "richText": {"content": {"value": {"document": doc}}}}
+        content = {"journalArticle": article, "articles": [{"slug": "related", "articleDate": "2025-01-01"}]}
+        data = json.dumps({"props": {"pageProps": {"content": content}}})
+        html = f'<nav>Support</nav><script id="__NEXT_DATA__" type="application/json">{data}</script>'
+        record = _extract_article_css(url, html, {}, "Zoox", "zoox_news_structured")
+        assert record["published"] == day
+        assert record["content"] == "Vehicle testing in Las Vegas."
+        assert extract_zoox_article(html, url + "-other") == ("", "")
+        assert extract_zoox_article(html.replace(day, "2026-02-31"), url)[1] == ""
+        assert extract_zoox_article(html, url.replace("zoox.com", "example.com")) == ("", "")
 
 
 def test_extract_aastocks_site_specific_published_from_inline_text() -> None:
