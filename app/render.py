@@ -9,7 +9,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .common import now_beijing, parse_datetime, read_jsonl
-from .digest_identity import event_facts, publisher_key, same_event
+from .digest_identity import event_facts, publisher_key, publisher_names, same_event
 from .industry_agent.verifier import build_domain_registry
 from .provenance import counts_text, label as route_label, merge, route_key
 from .report import METHOD_LABELS, METHOD_ORDER, empty_method_breakdown, empty_stage_funnel, load_or_init, mark_stage, patch_report, report_path
@@ -176,7 +176,7 @@ def select_digest_items(
     region_counts: Counter[str] = Counter()
     discovery_count = 0
     domains = build_domain_registry(config)
-    names = {value["publisher"].strip().casefold(): value["publisher"].casefold() for value in domains.values()}
+    names = publisher_names(pool, domains)
     publishers = {id(item): publisher_key(item, domains, names) for item in candidates}
 
     def can_add(item: dict[str, Any], enforce_region: bool) -> bool:

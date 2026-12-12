@@ -59,6 +59,31 @@ def test_unattributed_reprints_share_the_platform_cap() -> None:
     assert {row["id"] for row in select_digest_items(rows, DEFAULTS, config=SOURCES)} == {"a", "b", "d"}
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_publisher_attribution_does_not_gain_extra_slots_on_aggregators(configured: bool) -> None:
+    rows = [
+        _item("a1", "收费标准修改", host="www.original.example", score=100, source_name="Original News"),
+        _item("a2", "季度销量公布", host="original.example", score=99, source_name="Original News"),
+        _item("a3", "监管机构完成调查", host="finance.yahoo.com", score=98, source_name="Original News"),
+        _item("a4", "车辆召回信息更新", host="news.google.com", score=97, source_name="Original News - Google News"),
+        _item("a5", "新站点开始运营", host="www.msn.com", score=96, source_name="Original News on MSN"),
+        _item("b1", "另一家媒体的独家消息", host="other-news.example", score=95, source_name="Other News"),
+    ]
+    assert {row["id"] for row in select_digest_items(rows, DEFAULTS, config=SOURCES if configured else {})} == {
+        "a1", "a2", "b1"
+    }
+
+
+def test_reprints_with_same_explicit_credit_share_a_cap_without_direct_link() -> None:
+    rows = [
+        _item("a", "收费标准修改", host="finance.yahoo.com", score=100, source_name="Independent News on Yahoo Finance"),
+        _item("b", "季度销量公布", host="news.google.com", score=99, source_name="Independent News - Google News"),
+        _item("c", "监管机构完成调查", host="www.msn.com", score=98, source_name="Independent News via MSN"),
+        _item("d", "新车完成测试", host="bing.com", score=97, source_name="Independent News"),
+    ]
+    assert {row["id"] for row in select_digest_items(rows, DEFAULTS)} == {"a", "b"}
+
+
 def test_same_event_is_grouped_before_limits_with_all_sources_retained() -> None:
     rows = [
         _item("local", "特斯拉在奥斯汀推出Cybercab出租车服务", host="local.example", company="tesla",
@@ -101,6 +126,65 @@ def test_distinct_regulatory_decisions_from_the_same_agency_stay_separate() -> N
               what="加州公共事业委员会通过决定，要求公开运营设计域"),
         _item("b", "加州CPUC新规 D.26-12-002，要求披露运营设计域",
               what="加州公共事业委员会通过决定，要求公开运营设计域"),
+    ]
+    assert len(_dedupe_events(rows)) == 2
+
+
+def test_different_operating_stages_in_second_clause_stay_separate() -> None:
+    rows = [
+        _item("pilot", "特斯拉在奥斯汀上线Cybercab，先开展有人试运营", company="tesla"),
+        _item("commercial", "特斯拉在奥斯汀上线Cybercab，正式开放无人收费载客", company="tesla"),
+    ]
+    assert len(_dedupe_events(rows)) == 2
+
+
+def test_different_service_scopes_in_same_city_stay_separate() -> None:
+    rows = [
+        _item("airport", "特斯拉在迈阿密推出Cybercab机场接送服务", company="tesla"),
+        _item("night", "特斯拉在迈阿密推出Cybercab夜间载客服务", company="tesla"),
+    ]
+    assert len(_dedupe_events(rows)) == 2
+
+
+@pytest.mark.parametrize("with_second_number", [False, True])
+def test_decision_after_comma_prevents_generic_regulatory_merge(with_second_number: bool) -> None:
+    rows = [
+        _item("a", "加州CPUC要求公开运营设计域，决定 D.26-12-001",
+              what="加州公共事业委员会通过决定，要求公开运营设计域"),
+        _item("b", "加州自动驾驶运营设计域须公开" + ("，决定 D.26-12-002" if with_second_number else ""),
+              what="加州公共事业委员会通过决定，要求公开运营设计域"),
+    ]
+    assert len(_dedupe_events(rows)) == 2
+
+
+def test_pre_summary_reads_conflicting_decision_numbers_from_content() -> None:
+    text = "The agency issues a new robotaxi operational design domain reporting rule. " * 4
+    rows = [
+        {
+            "title": "CPUC issues new robotaxi operational design domain rule",
+            "content": f"Decision D.26-12-00{i}. {text}",
+            "link": f"https://example.com/rule-{i}",
+        }
+        for i in (1, 2)
+    ]
+    kept, dropped = dedupe_l3(rows)
+    assert len(kept) == 2
+    assert dropped == 0
+
+
+def test_unnumbered_disclosures_for_distinct_programs_stay_separate() -> None:
+    rows = [
+        _item("a", "加州CPUC要求公开运营设计域", what="加州公共事业委员会通过决定，要求无人驾驶试点公开运营设计域"),
+        _item("b", "加州CPUC要求公开运营设计域", what="加州公共事业委员会通过决定，要求有人驾驶部署公开运营设计域"),
+    ]
+    assert len(_dedupe_events(rows)) == 2
+
+
+def test_different_cities_in_launch_titles_stay_separate_on_shared_page() -> None:
+    url = "https://example.com/robotaxi"
+    rows = [
+        _item("austin", "特斯拉启动奥斯汀Cybercab载客服务", url=url, company="tesla"),
+        _item("dallas", "特斯拉启动达拉斯Cybercab载客服务", url=url, company="tesla"),
     ]
     assert len(_dedupe_events(rows)) == 2
 
