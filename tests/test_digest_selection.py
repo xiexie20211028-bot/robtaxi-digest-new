@@ -120,6 +120,14 @@ def test_event_context_changes_are_not_merged_even_with_the_same_url(title: str,
     assert len(_dedupe_events([original, update])) == 2
 
 
+def test_dates_after_company_name_keep_different_events_separate() -> None:
+    rows = [
+        _item("first", "特斯拉12月10日在迈阿密启动Cybercab载客", company="tesla"),
+        _item("second", "特斯拉12月12日在迈阿密启动Cybercab载客", company="tesla"),
+    ]
+    assert len(_dedupe_events(rows)) == 2
+
+
 def test_distinct_regulatory_decisions_from_the_same_agency_stay_separate() -> None:
     rows = [
         _item("a", "加州CPUC新规 D.26-12-001，要求披露运营设计域",

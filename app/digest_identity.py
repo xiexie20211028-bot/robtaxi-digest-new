@@ -35,7 +35,7 @@ RULE_AUTHORITY = re.compile(r"^([\u4e00-\u9fff]{2,16}委员会)(?=通过|批准|
 RULE_DECISION = re.compile(r"\bD[.\s-]?\d{2}-\d{2}-\d{3}\b", re.I)
 RULE_DISCLOSURE = re.compile(r"(?:公开|披露).{0,30}运营设计域")
 RULE_PROGRAM = re.compile(r"(?:无人|有人)驾驶(?:试点|部署)")
-EVENT_DATE = re.compile(r"(?:^|[于在])(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日")
+EVENT_DATE = re.compile(r"(?<!\d)(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日")
 OPERATING_PHASE = (
     ("pilot", re.compile(r"试运营|试点|示范运营|\b(?:pilot|trial)\b", re.I)),
     ("commercial", re.compile(r"商业载客|收费载客|付费载客|收费运营|\b(?:paid rides|commercial service)\b", re.I)),
