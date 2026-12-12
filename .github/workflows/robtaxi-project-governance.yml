@@ -1,4 +1,9 @@
 name: Robtaxi Project Governance
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+      && format('Project gate PR {0} {1} {2}', github.event.pull_request.number, github.event.action,
+                github.event.pull_request.draft && 'draft' || 'ready')
+      || format('Project gate postflight {0}', inputs.issue) }}
 
 on:
   pull_request:
@@ -47,7 +52,7 @@ jobs:
             exit 0
           fi
           if [[ -z "$ROBTAXI_PROJECT_READ_TOKEN" ]]; then
-            echo "ROBTAXI_PROJECT_READ_TOKEN is required; this gate fails closed."
+            echo "[project-task-gate] FAIL: [project-read-error] kind=authentication 无法读取 GitHub Project" >&2
             exit 1
           fi
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then

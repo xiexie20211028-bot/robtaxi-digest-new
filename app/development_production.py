@@ -8,12 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.development_policy import digest, production_status, require, timestamp, validate_contract
-from app.health_evidence import usable_health_report, matches_production
+from app.health_evidence import FETCH_COUNT_SOURCES, fetched_items, usable_health_report, matches_production
 from app.health_loop import _source_participated
 from app.health_issue import build_incidents
 from app.source_health import normalize_health_status
 from app.health_history import required_recovery_runs
-from app.development_budget import verifier_for_task
+from app.development_budget import fetch_receipt_status, verifier_for_task
 
 WORKFLOW = "robtaxi-digest-pages.yml"
 LEGACY_FIELDS = {"daily_pool_size", "baseline_count", "baseline_matched_count", "baseline_unmatched_count",
@@ -80,9 +80,17 @@ def evaluate_report(name: str, contract: dict, report: dict, jobs: list[dict], h
                         for k in ("feishu_push_status", "wecom_push_status")))
     if name == "source_health_v1":
         source = contract["production"].get("source_id")
-        rows = [r for r in report.get("source_stats", []) if r.get("source_id") == source]
+        stats = report.get("source_stats")
+        rows = [r for r in stats if isinstance(r, dict) and r.get("source_id") == source] if isinstance(stats, list) else []
         if len(rows) != 1 or not _source_participated(report, source) or not usable_health_report(health):
             return None
+        count_source = FETCH_COUNT_SOURCES.get(contract.get("issue"))
+        if count_source:
+            count = fetched_items(report, source)
+            if source != count_source or count is None:
+                return None
+            if count == 0:
+                return False
         return (normalize_health_status(rows[0]["status"]) == "healthy"
                 and not any(i.get("source_id") == source for i in build_incidents(health)))
     return None
@@ -94,17 +102,23 @@ def collect_evidence(client, policy: dict, pr: dict, contract: dict, verifier: s
     require(workflow.get("path") == f".github/workflows/{WORKFLOW}", "生产工作流身份不一致")
     runs = pages(client, f"{prefix}/actions/workflows/{workflow['id']}/runs?branch=main&event=schedule", "workflow_runs")
     evidence = []
+    count_source = FETCH_COUNT_SOURCES.get(contract.get("issue"))
     for run in sorted(runs, key=lambda r: r["created_at"]):
+        completed = run.get("status") == "completed"
         if (run.get("event") != "schedule" or run.get("head_branch") != "main"
-                or run.get("workflow_id") != workflow["id"] or run.get("status") != "completed"
+                or run.get("workflow_id") != workflow["id"] or (not completed and not count_source)
                 or timestamp(run["created_at"]) < timestamp(pr["merged_at"])):
             continue
         comparison = client.api(f"{prefix}/compare/{pr['merge_commit_sha']}...{run['head_sha']}")
-        if comparison.get("status") not in {"ahead", "identical"}:
-            continue
+        contains_merge = comparison.get("status") in {"ahead", "identical"}
         row = {"id": run["id"], "attempt": run["run_attempt"], "created_at": run["created_at"],
-               "event": "schedule", "contains_merge": True, "commit_sha": run["head_sha"],
+               "event": "schedule", "contains_merge": contains_merge, "commit_sha": run["head_sha"],
                "artifacts_complete": False, "acceptance_passed": None, "sources_executed": []}
+        if not contains_merge or not completed:
+            # 本次（含重跑）尚无正式产物时，保留位置，不能跨过它凑足连续两次。
+            if count_source:
+                evidence.append(row)
+            continue
         artifacts = pages(client, f"{prefix}/actions/runs/{run['id']}/artifacts", "artifacts")
         report, report_digest = artifact_json(client, run, artifacts, "robtaxi-notify", "run_report.json")
         if report is not None:
@@ -115,12 +129,28 @@ def collect_evidence(client, policy: dict, pr: dict, contract: dict, verifier: s
                 if not matches_production(health, run, policy['repository'], report_digest):
                     health = None
             passed = evaluate_report(verifier, contract, report, jobs, health)
+            if count_source:
+                row["fetched_items"] = fetched_items(report, count_source)
+            stats = report.get("source_stats")
             row.update({"artifacts_complete": passed is not None, "acceptance_passed": passed,
                         "report_sha256": report_digest,
-                        "sources_executed": [r["source_id"] for r in report.get("source_stats", [])
-                                             if r.get("source_id") and r.get("status") not in {None, "", "skipped", "not_run", "unavailable"}]})
+                        "sources_executed": [r["source_id"] for r in (stats if isinstance(stats, list) else [])
+                                             if isinstance(r, dict) and r.get("source_id") and r.get("status") not in {None, "", "skipped", "not_run", "unavailable"}]})
         evidence.append(row)
     return evidence
+
+
+def saved_fetch_receipt(history: list, delivery: dict) -> dict | None:
+    historical = bool(delivery.get("adoption_key"))
+    identity = "adoption_key" if historical else "contract_digest"
+    prefix = "historical_" if historical else ""
+    outcomes = {prefix + "production_verified": "complete", prefix + "production_requeue": "requeue"}
+    for receipt in history:
+        expected = outcomes.get(receipt.get("event"))
+        if (expected and receipt.get(identity) == delivery[identity]
+                and fetch_receipt_status(delivery, receipt) == expected):
+            return receipt
+    return None
 
 
 def reconcile_historical(client, policy: dict, task: dict, event: dict, *, apply: bool, maintenance: bool = False) -> dict:
@@ -137,7 +167,12 @@ def reconcile_historical(client, policy: dict, task: dict, event: dict, *, apply
         return {"issue": number, "status": "remaining_implementation", "remaining_issue": facts["remaining_issue"]}
     production = facts["production"]; registration = verifier_for_task(policy, number, client.events())
     name = registration.get("name")
+    count_source = FETCH_COUNT_SOURCES.get(number)
+    version = 2 if count_source else production.get("verifier_version", 1)
+    key_suffix = ":v2" if count_source else ""
     offline = production.get("mode") == "offline_replay"
+    if count_source and (offline or production.get("kind") != "source" or production.get("source_id") != count_source):
+        return {"issue": number, "status": "no_trusted_verifier"}
     offline_evidence = None
     if offline:
         from .development_acceptance import binding_for, evaluate_offline
@@ -158,7 +193,13 @@ def reconcile_historical(client, policy: dict, task: dict, event: dict, *, apply
         require(actual["tests_verified"] and not facts["remaining_scope"], "历史免生产验收缺少测试证据或仍有剩余工作")
     contract = {"issue": number, "production": {**production, "required_runs": required_recovery_runs(number, task.get("body", ""), max(int(production.get("required_runs", 2)), int(registration.get("required_runs", 2))))}}
     pr = client.api(f"repos/{policy['repository']}/pulls/{facts['pr']}")
-    runs = [] if production["kind"] == "none" or offline else collect_evidence(client, policy, pr, contract, name)
+    saved = None
+    if count_source:
+        saved = saved_fetch_receipt(client.events(number), {"issue": number, "merge_sha": facts["merge_sha"],
+                                    "production": contract["production"], "adoption_key": event["key"]})
+    runs = saved["evidence"] if saved else []
+    if saved is None and production["kind"] != "none" and not offline:
+        runs = collect_evidence(client, policy, pr, contract, name)
     if offline:
         passed = offline_evidence["acceptance_passed"]
         status = "complete" if passed is True else "requeue" if passed is False else "observing"
@@ -170,14 +211,16 @@ def reconcile_historical(client, policy: dict, task: dict, event: dict, *, apply
                 "blockers": task.get("blockers", []), "offline_evidence": offline_evidence}
     if status == "requeue" and apply:
         client.budget.check()
-        retry = {"event": "historical_production_requeue", "key": f"historical-requeue:{event['key']}",
+        retry = {"event": "historical_production_requeue", "key": f"historical-requeue:{event['key']}{key_suffix}",
                  "issue": number, "adoption_key": event["key"], "merge_sha": facts["merge_sha"],
                  "remaining_scope": facts["remaining_scope"], "evidence": runs, "offline_evidence": offline_evidence,
-                 "verifier": name, "verifier_version": production.get("verifier_version", 1),
+                 "verifier": name, "verifier_version": version,
                  "maintenance": maintenance, "run_id": getattr(client, "run_id", None),
                  "evidence_main_sha": actual["main_sha"],
                  "at": datetime.now(timezone.utc).isoformat()}
-        # 双边补写可恢复中断；迁移失败只开放剩余修复，不伪造旧合同。
+        # 延续原回执的时间和证据，避免中断后两侧各持一份不同记录。
+        retry = next((e for e in client.events(number) if e.get("key") == retry["key"]), retry)
+        retry = {k: v for k, v in retry.items() if not k.startswith("_")}
         for target in (number, None):
             if not any(e.get("key") == retry["key"] for e in client.events(target)):
                 client.append(retry, target)
@@ -187,11 +230,11 @@ def reconcile_historical(client, policy: dict, task: dict, event: dict, *, apply
         set_status(client, number, "待办")
     if status == "complete" and apply:
         client.budget.check()
-        key = f"historical-verified:{event['key']}"
+        key = f"historical-verified:{event['key']}{key_suffix}"
         if not any(e.get("key") == key for e in client.events(number)):
             client.append({"event": "historical_production_verified", "key": key, "issue": number,
                            "adoption_key": event["key"], "merge_sha": facts["merge_sha"], "evidence": runs,
-                           "verifier": name, "verifier_version": production.get("verifier_version", 1),
+                           "verifier": name, "verifier_version": version,
                            "acceptance_mode": "offline_replay" if offline else "normal_production" if production["kind"] != "none" else "no_observation",
                            "offline_evidence": offline_evidence,
                            "maintenance": maintenance, "run_id": getattr(client, "run_id", None),
@@ -358,7 +401,12 @@ def reconcile_production(client, policy: dict, issue: int | None = None, *, appl
         control_book = client.events() if policy.get("schema_version") == "robtaxi-autonomy-policy-v3" else None
         registration = verifier_for_task(policy, number, control_book or [])
         name = registration.get("name")
+        count_source = FETCH_COUNT_SOURCES.get(number)
+        version = 2 if count_source else 1
         no_observation = contract["production"]["kind"] == "none"
+        if count_source and (contract["production"]["kind"] != "source" or contract["production"].get("source_id") != count_source):
+            results.append({"issue": number, "status": "no_trusted_verifier"})
+            continue
         if not no_observation and (registration.get("kind") != contract["production"]["kind"]
                 or name not in {"report_compat_v1", "source_health_v1"}
                 or (name == "report_compat_v1" and (number != 69 or contract["production"]["kind"] != "task"))
@@ -369,25 +417,32 @@ def reconcile_production(client, policy: dict, issue: int | None = None, *, appl
         require(pr.get("merged") and pr.get("merge_commit_sha") == delivery["merge_sha"]
                 and pr["head"]["sha"] == delivery["head_sha"] and pr["base"]["ref"] == "main"
                 and pr["head"]["repo"]["full_name"] == policy["repository"], "生产验收交付身份不一致")
-        verified = next((e for e in history if e.get("event") == "production_verified"
-                         and e.get("issue") == number
-                         and e.get("merge_sha") == delivery["merge_sha"]
-                         and e.get("contract_digest") == delivery["contract_digest"]
-                         and e.get("verifier") == name and e.get("verifier_version", 1) == 1), None)
-        # 文档/纯测试任务合并后可完成，仍需核对正式交付身份并恢复中断的关闭/总盘更新。
-        evidence = [] if verified or no_observation else collect_evidence(client, policy, pr, contract, name)
         acceptance = {**contract, "production": {**contract["production"], "required_runs": required_recovery_runs(
                       number, task.get("body", ""), max(int(contract["production"].get("required_runs", 2)),
                       int(registration.get("required_runs", 2))))}}
-        status = "complete" if verified else production_status(acceptance, delivery["merge_sha"], evidence)
+        if count_source:
+            saved = saved_fetch_receipt(history, {**delivery, "issue": number, "production": acceptance["production"]})
+        else:
+            saved = next((e for e in history if e.get("event") == "production_verified" and e.get("issue") == number
+                          and e.get("merge_sha") == delivery["merge_sha"] and e.get("contract_digest") == delivery["contract_digest"]
+                          and e.get("verifier") == name and e.get("verifier_version", 1) == version), None)
+        if saved:
+            status = "complete" if saved["event"] == "production_verified" else "requeue"
+            evidence = saved.get("evidence", []) if count_source else []
+        else:
+            evidence = [] if no_observation else collect_evidence(client, policy, pr, contract, name)
+            status = production_status(acceptance, delivery["merge_sha"], evidence)
         result = {"issue": number, "status": status, "runs": [r["id"] for r in evidence]}
         results.append(result)
         if status == "observing":
             continue
         event_type = "production_verified" if status == "complete" else "production_requeue"
-        event = verified or {"event": event_type, "key": f"{event_type}:{number}:{delivery['merge_sha']}:{delivery['contract_digest']}",
+        event_key = f"{event_type}:{number}:{delivery['merge_sha']}:{delivery['contract_digest']}"
+        if count_source:
+            event_key += ":v2"
+        event = saved or {"event": event_type, "key": event_key,
                              "issue": number, "merge_sha": delivery["merge_sha"], "contract_digest": delivery["contract_digest"],
-                             "verifier": name, "verifier_version": 1, "evidence": evidence, "at": datetime.now(timezone.utc).isoformat()}
+                             "verifier": name, "verifier_version": version, "evidence": evidence, "at": datetime.now(timezone.utc).isoformat()}
         if not apply:
             if status == "complete":
                 if control_book is None:

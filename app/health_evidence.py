@@ -1,6 +1,19 @@
 """生产来源证据的共同有效性检查。缺少证据时保留未知。"""
 
 
+# 小马空列表修复的原工单把每次实际抓取量列为验收条件。
+FETCH_COUNT_SOURCES = {190: "pony_news_structured"}
+
+
+def fetched_items(report, source):
+    stats = report.get("source_stats")
+    if not isinstance(stats, list):
+        return None
+    rows = [row for row in stats if isinstance(row, dict) and row.get("source_id") == source]
+    count = rows[0].get("fetched_items") if len(rows) == 1 else None
+    return count if type(count) is int and count >= 0 else None
+
+
 def usable_health_report(health):
     if not isinstance(health, dict):
         return False

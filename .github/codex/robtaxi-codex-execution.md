@@ -50,7 +50,7 @@ plan 在当前运行内完成，不再启动 `codex exec`。合同使用 `robtax
 
 `python3.11 scripts/development_delivery.py --pr N --run-id 本次Codex任务ID` 从最新可信main重查范围、依赖、复核与测试证据，负责Ready、CI等待（30秒轮询/15分钟上限）、最终版本与额度检查、合并和回执。只看必要检查的最新可信结果，不让历史失败永久阻塞，也不用旧绿覆盖新pending。高影响复核通过后同次运行可交付。合并尝试结果不明只查询，不重复合并。不得使用admin、强推或绕过规则。
 
-本地review JSON明确绑定 head_sha、base_sha、contract_digest，再写入正式Issue；恢复时不重新绑定旧证据，版本变化必须重新复核。去重标识含三项绑定和结论，changes_requested进入修复流程。正式review已存在时可恢复未完成的标签更新。
+本地review JSON明确绑定 head_sha、base_sha、contract_digest，再写入正式Issue；恢复时不重新绑定旧证据，版本变化必须重新复核。去重标识含三项绑定和结论。独立复核要求修改时，保存 changes_requested 评语，再用 `release --stage changes_requested` 释放本次认领，让原 PR 回到开发修复。正式review已存在时可恢复未完成的标签更新。
 
 回退只通过 revert PR，且必须满足合同预定义条件、已有验收版本、无冲突和必要测试。不能安全回退时写发布冻结并通知用户。
 
@@ -65,6 +65,8 @@ verify-production 默认为只读；--apply 才按证据写production_verified/p
 试点仅允许 #69。v3/active 先恢复有效认领，优先处理有可信证据且可代码修复的 critical。在其余合格任务中按 P0→P3 排序，同级依次复核、交付、续做、规划，再按 Target、编号排序。每次释放后重新检查依赖、人工保留、验收绑定和交付影响。Project“开发中”不是进程锁；只有多个有效正式租约才属于执行冲突。
 
 本机需保持开机并登录，Codex 桌面端与 Shadowrocket 设置为登录启动和自动重连。定时任务使用独立 worktree，模型 `gpt-5.6-sol`、推理强度 medium、北京时间每日10:30。超过36小时没有成功 heartbeat 时，现有云端复盘工作流去重告警。
+
+云端读盘失败时，仓库管理员在 GitHub 核对专用只读凭证的有效期及 Project 访问权限。若需续期，在仓库 Actions secrets 更新 `ROBTAXI_PROJECT_READ_TOKEN`，并按新有效期设置提前提醒。保存后，从 `main` 手动运行一次 `Robtaxi Project Governance`，输入一张处于“待验证”或“观察中”的开放工程单编号。保存成功运行的链接作为云端恢复凭据。该工作流只校验总盘，原 PR 的复核、必需检查与生产验收仍分别执行。
 
 本机执行 `validate_project_task.py` 时，校验器优先使用显式的 `ROBTAXI_PROJECT_READ_TOKEN` 或 `GH_TOKEN`；两者均未提供时，只在非 GitHub Actions 环境通过固定参数 `gh auth token` 读取现有钥匙串登录。凭据只保存在校验器进程内，不打印、不落盘、不写入检查点，也不交给模型。GitHub Actions 缺少专用 `ROBTAXI_PROJECT_READ_TOKEN` 时继续 fail closed，不能使用此本机回退。
 

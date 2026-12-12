@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.development_policy import (DevelopmentError, RISK_LEVELS, check_fresh, digest, effective_risk, heartbeat_transition,
-                                    periods, require, reserve, select_tasks, timestamp, validate_contract,
+                                    periods, require, reserve, select_tasks, task_exclusion_reason, timestamp, validate_contract,
                                     validate_policy, verify_review)
 from app.development_runtime import GitHub, repository_lock, run
 from app.development_recovery import RecoveryBudget
@@ -31,6 +31,56 @@ LEGACY_REVIEW_WAITS = {
     "run_failed:task:01a1f6c5-dd75-7241-ba42-90213677cddb:57:3:blocked:499fde7e49dd6394b57ef1a50280f48a8fae0a13",
     "run_failed:task:01a1f6c5-dd75-7241-ba42-90213677cddb:58:6:blocked:5e13398fc7c69ad7f0d8f159634f577e06854520",
 }
+
+
+# #58 早期只支持 blocked 释放；已核对该次释放正是独立复核退修。
+# 只迁移这一对正式回执，不从摘要文字或同日其他阻塞推断原因。
+LEGACY_REJECTED_REVIEW = {
+    "run_failed:task:01a215b0-f35c-7ec1-940a-56d541fa590d:58:2:blocked:8dc5b534129ab9ea518dddcc60abbabe88eb96dd":
+        "review:58:ca798db176bef671ba6539481d2227930d7c93134f19494838cd696d66dd2557:changes_requested",
+}
+
+
+def released_for_review_changes(release: dict, history: list[dict]) -> bool:
+    review_key = LEGACY_REJECTED_REVIEW.get(release.get("evidence_key"))
+    if not review_key:
+        return False
+    failure = next((e for e in history if e.get("key") == release["evidence_key"] and e.get("event") == "run_failed"), {})
+    review = next((e for e in history if e.get("key") == review_key and e.get("event") == "review"), {})
+    return (failure.get("changed") is False and failure.get("claim_key") == release.get("claim_key")
+            and review.get("verdict") == "changes_requested" and review.get("producer") == "codex-scheduled"
+            and bool(review.get("evidence")) and all(review.get(k) and review[k] == failure.get(k)
+            for k in ("head_sha", "run_id", "contract_digest")))
+
+
+def tested_replacement_for_gate(task: dict, release: dict, history: list[dict]) -> bool:
+    """只有旧读盘故障和新代码测试均已写入同一任务，才用新提交接续。"""
+    pr = task.get("open_pr") or {}
+    key, contract = release.get("evidence_key"), task.get("contract_digest")
+    if not key or not contract or not pr:
+        return False
+    failure = next((e for e in history if e.get("event") == "run_failed" and e.get("key") == key
+                    and e.get("issue") == task["number"] and e.get("stage") == "blocked"), {})
+    old_head, new_head = failure.get("head_sha"), pr.get("headRefOid")
+    if not old_head or not new_head or old_head == new_head:
+        return False
+    from app.development_project_handoff import reviewed_replacement
+    if reviewed_replacement(task, release, failure, history):
+        return True
+    reservation = next((e for e in reversed(history) if e.get("event") == "project_gate_retry_reserved"
+                        and e.get("issue") == task["number"] and e.get("pr") == pr["number"]
+                        and e.get("head_sha") == old_head and e.get("contract_digest") == contract
+                        and key in e.get("covered_failure_keys", [])), {})
+    if not reservation.get("at") or not release.get("at"):
+        return False
+    after = max(timestamp(reservation["at"]), timestamp(release["at"]))
+    claims = {(e["key"], e["run_id"]) for e in history if e.get("event") == "task_claimed"
+              and e.get("issue") == task["number"] and e.get("action") == "execute" and e.get("key") and e.get("run_id")
+              and e.get("contract_digest") == contract}
+    return any(e.get("event") == "checkpoint" and e.get("stage") == "tests_passed" and e.get("issue") == task["number"]
+               and e.get("head_sha") == new_head and e.get("contract_digest") == contract
+               and (e.get("claim_key"), e.get("run_id")) in claims and e.get("at") and timestamp(e["at"]) > after
+               for e in history)
 
 
 def review_available_after(pr, history):
@@ -129,8 +179,9 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
             if task.get("risk") not in RISK_LEVELS:
                 task["exclusion_reason"] = "总盘风险缺失或无效"
             task["changes_requested"] = bool(reviews) and reviews[-1].get("verdict") == "changes_requested"
-            task["ci_failed"] = any(e.get("event") == "run_failed" and e.get("reason") == "ci_failed"
-                                    and e.get("head_sha") == prs[0]["headRefOid"] for e in history)
+            ci_failures = [e for e in history if e.get("event") == "run_failed" and e.get("reason") == "ci_failed"
+                           and e.get("head_sha") == prs[0]["headRefOid"]]
+            task["ci_failed"] = bool(ci_failures)
             task["review_needed"] = bool(contract) and planned_high and not reviews
         elif merged_by_issue.get(task["number"]):
             # 即使进程在合并成功、落回执之前崩溃，也不重新创建 PR。
@@ -180,10 +231,6 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                 task["blocked_reason"] = "风险尚未评估"
             if task.get("review_needed") and periods(datetime.now(timezone.utc))[0] <= review_available_after(task["open_pr"], history):
                 task["blocked_reason"] = "等待下一天独立复核"
-            releases = [e for e in history if e.get("event") == "task_released" and e.get("stage") == "blocked"]
-            if (releases and releases[-1].get("evidence_key") not in LEGACY_REVIEW_WAITS
-                    and releases[-1].get("evidence_digest") == (task.get("health_evidence_digest") or task.get("contract_digest"))):
-                task["blocked_reason"] = "同一证据下任务仍阻塞，等待新证据或明确处理"
             production = (task.get("contract") or {}).get("production", {})
             blocked_sources = {i.get("source_id") for i in health_queue.get("blocked_incidents", []) if i.get("source_id")}
             if production.get("source_id") in blocked_sources:
@@ -195,6 +242,32 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                 registration = verifier_for_task(policy, task["number"], events)
                 if registration.get("kind") != production["kind"] or (production["kind"] == "source" and registration.get("source_id") != production.get("source_id")):
                     task["blocked_reason"] = "缺少任务绑定的可信生产验收器"
+            if not task_exclusion_reason(task, policy):
+                releases = [e for e in history if e.get("event") == "task_released" and e.get("stage") == "blocked"]
+                release = releases[-1] if releases else {}
+                same_block = (bool(release) and release.get("evidence_key") not in LEGACY_REVIEW_WAITS
+                              and release.get("evidence_digest") == (task.get("health_evidence_digest") or task.get("contract_digest"))
+                              and not released_for_review_changes(release, history)
+                              and not tested_replacement_for_gate(task, release, history))
+                if prs and (task["ci_failed"] or same_block):
+                    from app.development_project_gate import project_gate_recovery
+                    recovery = project_gate_recovery(client, task, history, main)
+                    covered = set(recovery.get("covered_failure_keys", []))
+                    if recovery.get("state") in {"retry", "recovered", "pending"} and covered:
+                        task["project_gate_failure_keys"] = sorted(covered)
+                        task["ci_failed"] = any(e.get("key") not in covered for e in ci_failures)
+                        same_block = same_block and release.get("evidence_key") not in covered
+                        if task["ci_failed"]:
+                            task["blocked_reason"] = "当前 PR 还有其他 CI 失败，等待分别核实"
+                        elif recovery["state"] == "pending":
+                            task["blocked_reason"] = recovery.get("reason") or "已申请重新检查，等候当前 PR 的云端结果"
+                    elif recovery.get("state") == "blocked":
+                        task["blocked_reason"] = ("云端读盘未确认恢复。请管理员核对专用凭证，"
+                                                  f"从 main 对 #{task['number']} 运行只读 postflight 校验")
+                    elif recovery.get("state") == "unverified":
+                        task["blocked_reason"] = recovery["reason"]
+                if same_block and not task.get("blocked_reason"):
+                    task["blocked_reason"] = "同一证据下任务仍阻塞，等待新证据或明确处理"
             task["pending_delivery_conflicts"] = delivery_preview(client, task, pending, events)
     selection = select_tasks(tasks, policy)
     # 当天已领取的Issue优先恢复，不受新的P0或阶段变化挤占；其他运行不能接管租约。
@@ -379,6 +452,8 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
     event = {**reserve(state["events"], policy, now, "task", key), "event": "task_claimed",
              "issue": requested, "action": action, "contract_digest": digest(contract) if contract and action != "plan" else None,
              "run_id": getattr(client, "run_id", None), "lease_until": deadline.isoformat()}
+    if task.get("project_gate_failure_keys") and action in {"review", "delivery"}:
+        event["project_gate_failure_keys"] = task["project_gate_failure_keys"]
     set_status(client, requested, "待验证" if action in {"review", "delivery"} else "开发中")
     client.append(event)
     client.append(event, requested)
@@ -415,6 +490,12 @@ def release_task(client: GitHub, policy: dict, state: dict, issue: int, stage: s
     related = []
     if stage == "planned":
         proofs = [e for e in history if e.get("event") == "contract" and e.get("claim_key") == claimed["key"]]
+    elif stage == "changes_requested":
+        require(claimed.get("action") == "review", "仅本次独立复核认领可交回开发")
+        proofs = [e for e in history if e.get("event") == "review" and e.get("producer") == "codex-scheduled"
+                  and e.get("verdict") == "changes_requested" and e.get("claim_key") == claimed["key"]
+                  and e.get("head_sha") == (task.get("open_pr") or {}).get("headRefOid")
+                  and e.get("base_sha") == state["main_sha"] and e.get("contract_digest") == task.get("contract_digest")]
     elif stage == "waiting_production":
         proofs = [e for e in history if e.get("event") == "delivery" and e.get("at", "") >= claimed["at"]]
         if not proofs and task.get("open_pr"):
@@ -489,7 +570,7 @@ def checkpoint_review(client: GitHub, state: dict, task: dict, claim_event: dict
     authors = {e.get("run_id") for e in task.get("events", []) if e.get("stage") == "tests_passed"
                and e.get("head_sha") == pr["headRefOid"] and e.get("run_id")}
     require(not getattr(client, "run_id", None) or client.run_id not in authors, "执行运行不能复核自己的提交")
-    event = {**review, "event": "review", "run_id": getattr(client, "run_id", None),
+    event = {**review, "event": "review", "claim_key": claim_event.get("key"), "run_id": getattr(client, "run_id", None),
              "key": f"review:{issue}:{digest(expected)}:{review['verdict']}", "at": now.isoformat()}
     result = _deduplicated_append(client, event, task.get("events", []), issue)
     client.label(issue, "review" if review["verdict"] == "approve" else "planning")
@@ -527,6 +608,20 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
              "issue": issue, "stage": stage, "summary": summary.strip(), "head_sha": head_sha,
              "claim_key": claim_event["key"], "contract_digest": task["contract_digest"],
              "changed": changed, "at": now.isoformat()}
+    if "cause_key" in payload:
+        cause_key = payload["cause_key"]
+        pr = task.get("open_pr") or {}
+        require(kind == "run_failed" and stage == "blocked" and changed is False and head_sha
+                and head_sha == pr.get("headRefOid") and cause_key == f"ci-failed:{claim_event['key']}:{head_sha}",
+                "封存说明必须引用当前认领和提交的 CI 失败")
+        history = task.get("events", [])
+        require(any(e.get("event") == "run_failed" and e.get("reason") == "ci_failed" and e.get("key") == cause_key
+                    and e.get("claim_key") == claim_event["key"] and e.get("head_sha") == head_sha
+                    and e.get("issue") == issue and e.get("pr") == pr["number"] and e.get("failed_checks")
+                    for e in history), "缺少注明同一 PR 失败检查的正式交付回执")
+        require(all(e.get("cause_key") == cause_key for e in history if e.get("key") == event["key"]),
+                "已有封存说明未绑定此次 CI 失败，不能事后改变原因")
+        event["cause_key"] = cause_key
     return _deduplicated_append(client, event, task.get("events", []), issue)
 
 
@@ -561,7 +656,7 @@ def main() -> int:
     from app.health_loop_sync import SyncError
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["inspect", "dispatch", "claim", "checkpoint", "release", "heartbeat", "cloud-heartbeat", "verify-production", "sync-health", "finish"])
-    parser.add_argument("--stage", choices=["planned", "tests_passed", "pr_created", "waiting_ci", "waiting_review", "waiting_production", "blocked"])
+    parser.add_argument("--stage", choices=["planned", "tests_passed", "pr_created", "waiting_ci", "waiting_review", "waiting_production", "changes_requested", "blocked"])
     parser.add_argument("--out", default=None)
     parser.add_argument("--stop-reason", help="失败收尾时已核实的中断原因")
     parser.add_argument("--outcome", choices=["progress", "waiting_production", "needs_approval", "no_eligible_task", "failed"], default="no_eligible_task")
