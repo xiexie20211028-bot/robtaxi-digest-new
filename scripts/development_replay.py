@@ -48,7 +48,7 @@ def replay(base: str, head: str) -> dict:
         trusted = [baseline / harness, *fixtures,
                    baseline / "tests/fixtures/golden_scope.json",
                    baseline / "tests/test_taxonomy_golden.py", baseline / "tests/test_datetime_parsing.py",
-                   baseline / "tests/test_golden_event_replay.py"]
+                   baseline / "tests/test_golden_event_replay.py", baseline / "tests/test_hybrid_production.py"]
         for source in trusted:
             require(source.is_file(), f"缺少可信测试输入：{source.name}")
             dest = candidate / source.relative_to(baseline)
@@ -67,7 +67,10 @@ def replay(base: str, head: str) -> dict:
             results.append({"fixture": relative, "input_sha256": digest(json.loads(source.read_text())), "base": reports[0], "head": reports[1]})
         for root in (baseline, candidate):
             run([sys.executable, "-m", "pytest", "-q", "--noconftest", "-c", "/dev/null",
-                 "tests/test_taxonomy_golden.py", "tests/test_datetime_parsing.py", "tests/test_golden_event_replay.py"],
+                 "tests/test_taxonomy_golden.py", "tests/test_datetime_parsing.py", "tests/test_golden_event_replay.py",
+                 "tests/test_hybrid_production.py::test_route_union_survives_url_title_and_event_clustering",
+                 "tests/test_hybrid_production.py::test_homepage_does_not_merge_unrelated_candidate_titles",
+                 "tests/test_hybrid_production.py::test_pony_case_checks_prior_original_before_deciding_increment"],
                 cwd=root, env={**env, "PYTHONPATH": str(root)}, timeout=300)
         return {"schema_version": "robtaxi-development-replay-v1", "base_sha": base, "head_sha": head,
                 "passed": True, "external_model_outputs": "not_used", "events": results,

@@ -31,6 +31,28 @@ def latest_normal_run(client) -> list[dict]:
     return rows
 
 
+def missed_sources(client, consumed):
+    """从最近一次连续消费点向后补。按生产顺序写，绝不以最新报告跳过中间运行。"""
+    latest = latest_normal_run(client)
+    if not latest or not consumed:
+        return latest
+    # 用上次已完整保存的生产日期过滤 GitHub 查询，日期留一天北京时间边界。
+    previous = max(e["production_date"] for e in consumed.values())
+    since = (datetime.fromisoformat(previous) - timedelta(days=1)).date().isoformat()
+    definition = latest[0]["workflow_id"]
+    endpoint = (f"repos/{client.repo}/actions/workflows/{definition}/runs"
+                f"?branch=main&event=schedule&status=completed&created=%3E%3D{since}")
+    runs = pages(client, endpoint, "workflow_runs")
+    rows = []
+    for run in runs:
+        require(run.get("workflow_id") == definition and run.get("head_branch") == "main"
+                and run.get("event") == "schedule" and run.get("status") == "completed", "补读的生产身份不符")
+        key = (str(run["id"]), run["run_attempt"])
+        if key not in consumed and run["id"] != latest[0]["id"]:
+            rows.append(run)
+    return sorted(rows, key=lambda r: (r["created_at"], r["id"])) + latest
+
+
 def normal_runs(client, workflow: str) -> list[dict]:
     prefix = f"repos/{client.repo}"
     definition = client.api(f"{prefix}/actions/workflows/{workflow}")
@@ -114,7 +136,10 @@ def sync_health(client, policy: dict, directory: Path, *, apply: bool = False, p
                 and e.get("production_date") and e.get("global_state_valid") is True}
     checkpoint("读取生产运行目录")
     maintenance_deadline = time.monotonic() + 300
-    sources = latest_normal_run(client) if phase == "current" else normal_runs(client, WORKFLOW)
+    if phase == "current" and getattr(client, "lane", "legacy") == "fault":
+        sources = missed_sources(client, consumed)
+    else:
+        sources = latest_normal_run(client) if phase == "current" else normal_runs(client, WORKFLOW)
 
     def stopping():
         if client.budget and client.budget.remaining() <= 180:
@@ -165,7 +190,7 @@ def sync_health(client, policy: dict, directory: Path, *, apply: bool = False, p
             "decision": str(path), "receipt": args.out}
 
     # 第一阶段先处理来源；没有任何评审产物也必须能完成来源观察保存。
-    for run in sources[-1:] if phase == "current" else sources:
+    for run in sources:
         if stopping(): break
         proof = consumed.get((str(run['id']), run['run_attempt']))
         row = {"production_run_id": str(run['id']), "attempt": run['run_attempt']}

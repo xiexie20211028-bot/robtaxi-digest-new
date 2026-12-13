@@ -2,7 +2,7 @@
 
 本手册供 Codex 桌面端项目定时任务显式读取。GitHub 是正式状态，本地工作区和 `.local/` 缓存可丢弃。新闻生产、行业研究和复盘仍由现有 GitHub Actions 运行。
 
-整轮租约覆盖健康同步与研发命令，90分钟截止不因恢复而延长。开始先 `inspect --start-run --run-id ID --trigger schedule`，其他有效整轮存在时只记录并发跳过。健康 `apply` 也必须传同一 `--run-id ID`；全部输出使用 `.local/robtaxi-development/runs/ID/`，避免不同上下文共享产物。心跳拒绝不属于本轮的健康回执。结束前执行 `python3.11 -m app.development_cycle finish --run-id ID --decision FILE --health-sync FILE --outcome no_eligible_task`（按实际结果选择 progress/waiting_production/needs_approval/no_eligible_task/failed）；结束后旧上下文不可再写，已过期时仅保留本地证据。
+按[定时入口](codex-scheduled-prompt.txt)选择 fault 或 product，整轮截止不因恢复延长。开始先 `inspect --start-run --run-id ID --trigger schedule --lane 流程`，其他有效整轮存在时只记录并发跳过。健康 `apply` 也必须传同一 `--run-id ID`；全部输出使用 `.local/robtaxi-development/runs/ID/`，避免不同上下文共享产物。心跳拒绝不属于本轮的健康回执。结束前执行 `python3.11 -m app.development_cycle finish --run-id ID --decision FILE --health-sync FILE --outcome no_eligible_task`（按实际结果选择 progress/waiting_production/needs_approval/no_eligible_task/failed）；结束后旧上下文不可再写，已过期时仅保留本地证据。
 
 ## 授权与费用
 
@@ -18,7 +18,7 @@
 2. active v3 按预算手册直接调用 `development_cycle dispatch --apply --run-id ID`。派工结果含现有会话应执行的唯一任务。v2/pilot 登记本轮后执行 `python3.11 -m app.development_cycle sync-health --apply --run-id 本次Codex任务ID`，统一重建、判断和逐项保存。来源不等待无关业务复盘；复盘只在真实日期及生产关联可信时补录，不轮询。公共权限、租约、状态或整份报告异常仍全轮停止。
 3. v2/pilot 执行 `python3.11 -m app.development_cycle verify-production --apply --run-id 本次Codex任务ID`，先核验已合并任务。
 4. v2/pilot 执行 `python3.11 -m app.development_cycle inspect --run-id 本次Codex任务ID`，从本轮独立快照读取 next_action 和排除原因。v3 每次阶段释放后重新运行 dispatch，在剩余预算内继续。
-5. 只有全部健康对账完成才运行成功 heartbeat；无变化、失败、等待也执行 finish 生成当天研发简报，严重异常按事件另行提醒。来源同步与业务复盘分别陈述，不以缺复盘解释为零异常。
+5. 只有故障入口核验本轮健康回执，需求入口不需健康回执。两条流程各自收尾，晚班合并日报，严重异常按事件另行提醒。来源同步与业务复盘分别陈述，不以缺复盘解释为零异常。
 
 ## 规划与领取
 
@@ -30,9 +30,9 @@ plan 在当前运行内完成，不再启动 `codex exec`。合同使用 `robtax
 {"event":"contract","contract":{}}
 ```
 
-每次运行开始先 `python3.11 -m app.development_cycle inspect --start-run --run-id 本次Codex任务ID --trigger schedule`，登记正式90分钟截止时间；所有后续控制器命令传同一 --run-id。预算含健康对账、规划、等待和恢复，不允许换ID重置。控制和开发worktree持久保存在项目内，禁止使用易清理的系统临时目录。
+每次运行开始先 `python3.11 -m app.development_cycle inspect --start-run --run-id 本次Codex任务ID --trigger schedule --lane fault或product`，登记当前时段截止时间；所有后续控制器命令传同一 --run-id。预算含健康对账、规划、等待和恢复，不允许换ID重置。控制和开发worktree持久保存在项目内，禁止使用易清理的系统临时目录。
 
-规划前也先 claim，当天额度按日期+Issue计算。然后运行 `python3.11 -m app.development_cycle checkpoint --issue N --event FILE --run-id 本次Codex任务ID`。脚本验证版本、主分支基线、实际依赖和保留事项，并更新自动化标签。无关提交不会使合同失效；命中 allowed/relevant 路径才重新规划。
+v3 的 dispatch 自动完成 claim，按时段和当日累计时间计算。然后运行 `python3.11 -m app.development_cycle checkpoint --issue N --event FILE --run-id 本次Codex任务ID`。脚本验证版本、主分支基线、实际依赖和保留事项，并更新自动化标签。无关提交不会使合同失效；命中 allowed/relevant 路径才重新规划。
 
 合同保存后用 inspect --issue N 定向读取并继续开发。claim 在控制Issue和任务Issue记录同一事件；同运行恢复有效租约不重复扣额、不延长截止时间，另一运行被拒绝；v2 当天第二项被拒绝，v3 已释放任务按预算重新计算队列。旧无run_id的有效租约先登记唯一归属；过期租约不能复活。系统不得把Project“开发中”误当作正在持有租约。
 
@@ -58,13 +58,13 @@ plan 在当前运行内完成，不再启动 `codex exec`。合同使用 `robtax
 
 ### 生产验收与排序
 
-生产验收只从正常schedule、main分支、指定生产workflow获取原始产物，核对合并版本祖先关系、run_id/attempt和来源参与情况。#69注册 report_compat_v1，检查八个字段缺失、报告可解析、render/notify及build/deploy/notify作业成功、原有两渠道通知状态；无关self_check告警不能代替本任务结论。source_health_v1须在可信策略按Issue与source_id单独登记，要求连续两次有效恢复。无可信验收器不自动关闭。
+生产验收只从正常schedule、main分支、指定生产workflow获取原始产物，核对合并版本祖先关系、run_id/attempt和来源参与情况。#69注册 report_compat_v1，检查八个字段缺失、报告可解析、render/notify及build/deploy/notify作业成功、原有两渠道通知状态；无关self_check告警不能代替本任务结论。source_health_v1 由正式同步证明绑定工程单及来源，要求连续两次有效恢复。无可信验收器不自动关闭。
 
 verify-production 默认为只读；--apply 才按证据写production_verified/production_requeue、关闭或重开Issue并同步总盘。证据先写，状态后写，中断后从正式记录恢复。产物缺失或未执行来源保持观察，明确失败回到待办并重新规划。该入口不得触发生产工作流或额外推送。
 
 试点仅允许 #69。v3/active 先恢复有效认领，优先处理有可信证据且可代码修复的 critical。在其余合格任务中按 P0→P3 排序，同级依次复核、交付、续做、规划，再按 Target、编号排序。每次释放后重新检查依赖、人工保留、验收绑定和交付影响。Project“开发中”不是进程锁；只有多个有效正式租约才属于执行冲突。
 
-本机需保持开机并登录，Codex 桌面端与 Shadowrocket 设置为登录启动和自动重连。定时任务使用独立 worktree，模型 `gpt-5.6-sol`、推理强度 medium、北京时间每日10:30。超过36小时没有成功 heartbeat 时，现有云端复盘工作流去重告警。
+本机需保持开机并登录，Codex 桌面端与 Shadowrocket 设置为登录启动和自动重连。定时任务使用独立 worktree，模型 `gpt-5.6-sol`、推理强度 medium、北京时间故障 09:30、21:30，需求 11:00。超过36小时没有成功 heartbeat 时，现有云端复盘工作流去重告警。
 
 云端读盘失败时，仓库管理员在 GitHub 核对专用只读凭证的有效期及 Project 访问权限。若需续期，在仓库 Actions secrets 更新 `ROBTAXI_PROJECT_READ_TOKEN`，并按新有效期设置提前提醒。保存后，从 `main` 手动运行一次 `Robtaxi Project Governance`，输入一张处于“待验证”或“观察中”的开放工程单编号。保存成功运行的链接作为云端恢复凭据。该工作流只校验总盘，原 PR 的复核、必需检查与生产验收仍分别执行。
 

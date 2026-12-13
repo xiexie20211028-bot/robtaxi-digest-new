@@ -4,8 +4,8 @@
 
 ## 开始前
 
-1. 搜索总盘和现有 Issues，复用同一根因或目标；自动 Health Issue 只作证据。
-2. 正式 Issue 加入总盘，填 Status、Priority、Task Type、Change Risk、Target、Route 和 Assignee。
+1. 需求搜索总盘和现有 Issues，故障按正式告警关联查修复单。自动 Health Issue 只作证据。
+2. 需求正式 Issue 加入总盘即交办。故障修复须通过 [Issue 独立登记](robtaxi-health-loop.md)，不要求大盘。分别填 Status、Priority、Task Type、Change Risk、Target、Route 和 Assignee。
 3. 普通任务写“问题或目标”“验收标准”；Medium 另写“证据”“验证与回退”；High 另写“根因与风险”“实施方案”“上线与监控”。
 4. 没有开放 Blocked by 后，将状态设为“开发中”，运行 `python3 scripts/validate_project_task.py --issue <issue> --phase preflight`。
 5. 从最新 `origin/main` 建立独立工作区，不触碰已有 WIP。

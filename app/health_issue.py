@@ -478,6 +478,9 @@ def sync_health_issue(
     active_ids = {str(incident["incident_id"]) for incident in incidents}
     issue_urls: list[str] = []
     issue_numbers: list[int] = []
+    changed: list[dict[str, Any]] = []
+    changed_urls: list[str] = []
+    severity_rank = {"warning": 1, "error": 2, "critical": 3}
     superseded: dict[int, int] = {}
 
     for incident in incidents:
@@ -504,6 +507,15 @@ def sync_health_issue(
             occurrence_count=occurrence_count,
         )
         severity = str(incident.get("severity", health.get("overall_status", "warning")))
+        # 原单更新前判断，首次发现、恢复后复发和升级各提醒一次。
+        previous_labels = {(label if isinstance(label, str) else label.get("name"))
+                           for label in (existing or {}).get("labels", [])}
+        previous_rank = max((rank for name, rank in severity_rank.items()
+                             if f"health-{name}" in previous_labels), default=0)
+        if not previous_rank and (match := re.search(r"(?m)^- 状态：`(warning|error|critical)`", existing_body)):
+            previous_rank = severity_rank[match[1]]
+        alert = (existing is None or existing.get("state") == "closed"
+                 or severity_rank.get(severity, 0) > previous_rank)
         labels = ["robtaxi-health", f"health-{severity}", "proposal-pending"]
         title = _incident_title(incident, date_text)
         if existing is None:
@@ -530,6 +542,11 @@ def sync_health_issue(
             issue_numbers.append(issue_number)
         if issue_url:
             issue_urls.append(issue_url)
+        if alert:
+            subject = incident.get("source_id") or incident.get("check_id")
+            changed.append({"severity": severity, "summary": f"{subject} · {incident.get('summary', '')}"})
+            if issue_url:
+                changed_urls.append(issue_url)
 
     if _can_reconcile_incidents(health):
         for issue in issues:
@@ -554,7 +571,12 @@ def sync_health_issue(
 
     refreshed = client.list_health_issues()
     stale = stale_pending_issues(refreshed)
-    alert_text = build_alert_text(health, issue_urls, stale)
+    # 旧的待诊断标签仅供核对。持续阻塞由研发日报按正式进度追踪。
+    alert_text = ""
+    if changed:
+        highest = max(changed, key=lambda item: severity_rank.get(item["severity"], 0))
+        alert_text = build_alert_text({**health, "overall_status": highest["severity"], "findings": changed},
+                                      changed_urls, [])
     return {
         "issue_url": issue_urls[0] if issue_urls else "",
         "issue_number": issue_numbers[0] if issue_numbers else 0,

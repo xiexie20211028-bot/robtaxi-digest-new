@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .common import read_json, write_json
+from . import development_faults as faults
 from .health_loop import action_fingerprint
 from .health_evidence import FETCH_COUNT_SOURCES
 from .health_history import canonical_history, counts, observation_marker, pending_observations, parse_observations, validate_observation, required_recovery_runs
@@ -169,7 +170,7 @@ def _build_all_sync_operations(decision: dict[str, Any], official_state: dict[st
         )
         if action in {"verify", "close"} and not issue_number:
             raise SyncError(f"{action} 缺少正式工程 Issue")
-        if issue_number in FETCH_COUNT_SOURCES and (action in {"close", "verify"}
+        if (issue_number in FETCH_COUNT_SOURCES or official_state.get("fault_lane")) and (action in {"close", "verify"}
                 or (action == "create_task" and current.get("project_status") == "观察中")):
             # 旧工程计划也不能抢先修改观察中任务；由生产验收统一判定完成或退修。
             continue
@@ -436,7 +437,11 @@ class GhMetadataClient:
         except json.JSONDecodeError as exc:
             raise SyncError("GitHub 返回格式不完整，已停止同步") from exc
 
-    def preflight(self, *, run_evidence: dict[str, Any] | None = None) -> dict[str, Any]:
+    @property
+    def fault_lane(self):
+        return getattr(self.transport, "lane", None) == "fault"
+
+    def _check_project(self):
         owner, name = self.repository.split("/", 1)
         query = """query($owner:String!, $name:String!, $login:String!, $number:Int!) {
           repository(owner:$owner, name:$name) { nameWithOwner }
@@ -455,6 +460,14 @@ class GhMetadataClient:
         if not self._fields or updated_at != self._project_updated_at:
             self._refresh_fields()
         self._project_id, self._project_updated_at = project_id, updated_at
+
+    def preflight(self, *, run_evidence: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.fault_lane:
+            repo = self._json(["api", f"repos/{self.repository}"])
+            if repo.get("full_name") != self.repository:
+                raise SyncError("GitHub 仓库身份无法核对")
+        else:
+            self._check_project()
         issues = self._json(
             [
                 "issue",
@@ -469,7 +482,7 @@ class GhMetadataClient:
                 "number,title,state,body,url,assignees,author,closedAt,labels",
             ]
         )
-        project_payload = self._json(
+        project_payload = {"items": []} if self.fault_lane else self._json(
             ["project", "item-list", str(self.project), "--owner", self.owner, "--limit", "1000", "--format", "json"]
         )
         if not isinstance(issues, list) or not isinstance(_dict(project_payload).get("items"), list):
@@ -494,6 +507,11 @@ class GhMetadataClient:
 
     def validate_write_access(self) -> None:
         """在任何 apply 写入前确认仓库和个人 Project 都可更新。"""
+        if self.fault_lane:
+            repo = self._json(["api", f"repos/{self.repository}"])
+            if repo.get("full_name") != self.repository or repo.get("permissions", {}).get("push") is not True:
+                raise SyncError("无法确认仓库写权限")
+            return
         owner, name = self.repository.split("/", 1)
         query = """
 query($owner:String!,$name:String!,$login:String!,$number:Int!) {
@@ -706,12 +724,21 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
                 key = fallback
             if not key:
                 continue
-            item = self._project_item(number)
+            if self.fault_lane:
+                state = faults.fault_state(self.transport.events_from_comments(comments), number)
+                if not state or faults.REPAIR_LABEL not in faults.labels(issue):
+                    # 中断于建单和登记之间时，复用原始建单标记续做。
+                    continue
+                if state["binding"]["incident_key"] != key:
+                    raise SyncError("修复任务与事故登记不一致")
+                item = {"status": state["status"]}
+            else:
+                item = self._project_item(number)
             merge_evidence = _dict(latest.get("merge_evidence"))
-            if str(item.get("status", "")) == "观察中":
+            if not self.fault_lane and str(item.get("status", "")) == "观察中":
                 merge_evidence = self._merged_pr_evidence(number)
             merged_commit = str(merge_evidence.get("merged_commit", latest.get("merged_commit", "")))
-            merged_commit_reachable = self._commit_reachable(merged_commit, run_commit)
+            merged_commit_reachable = not self.fault_lane and self._commit_reachable(merged_commit, run_commit)
             incidents[key] = {
                 "incident_key": key,
                 "category": "source" if key.startswith("source:") else "delivery",
@@ -723,7 +750,7 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
                 "project_status": str(item.get("status", "")),
                 "lifecycle": (
                     "closed"
-                    if str(issue.get("state", "")).upper() == "CLOSED"
+                    if str(issue.get("state", "")).upper() == "CLOSED" or (self.fault_lane and item["status"] == "已完成")
                     else "observing"
                     if str(item.get("status", "")) == "观察中"
                     else "open"
@@ -763,6 +790,7 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
         return {
             "schema_version": STATE_SCHEMA,
             "complete": True,
+            "fault_lane": self.fault_lane,
             "repository": self.repository,
             "project_number": self.project,
             "incidents": incidents,
@@ -927,7 +955,7 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
         source = str(operation.get("source_id", "")) or "未识别来源"
         reason = str(operation.get("reason_code", "")) or "unknown"
         risk = str(operation.get("risk", "Medium"))
-        scope = f"单一信源 `{source}`" if operation.get("source_id") else "交付或平台链路"
+        scope = f"单一信源 `{source}`" if operation.get("source_id") else f"自检项 `{key}`"
         lines = [
             _incident_marker(key),
             "## 问题或目标",
@@ -953,13 +981,13 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
                 [
                     "",
                     "## 根因与风险",
-                    "需要人工确认根因；High 风险任务不得由普通健康恢复自动关闭。",
+                    "先复现问题并确认根因。高风险任务必须按独立验收条件复核。",
                     "",
                     "## 实施方案",
-                    "完成只读诊断后另行提出方案，未经批准不得实施或上线。",
+                    "确认影响范围后制定执行说明，仅在主分支策略授权范围内实施。",
                     "",
                     "## 上线与监控",
-                    "合并和生产启用需要用户明确批准，并按专门验收标准验证。",
+                    "合并前必须完成独立复核。涉及保留事项需用户另行批准，上线后用正常生产结果验证。",
                 ]
             )
         if operation.get("create_marker"):
@@ -983,6 +1011,7 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
                 self._task_body(operation),
                 "--assignee",
                 self.owner,
+                *(["--label", faults.REPAIR_LABEL] if self.fault_lane else []),
             ]
         ).stdout.strip()
         match = re.search(r"/issues/(\d+)$", output)
@@ -991,7 +1020,9 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
             if confirmed:
                 return confirmed
             raise ItemWriteUnknown("建单响应缺少编号，正式 Issue 仍待核对")
-        return {"number": int(match.group(1)), "url": output, "state": "OPEN", "assignees": [{"login": self.owner}]}
+        return {"number": int(match.group(1)), "url": output, "state": "OPEN", "assignees": [{"login": self.owner}],
+                "body": self._task_body(operation), "author": {"login": self.owner},
+                "labels": [faults.REPAIR_LABEL] if self.fault_lane else []}
 
     def _sync_comment(self, operation: dict[str, Any]) -> str:
         state = {
@@ -1025,7 +1056,7 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
 
     def _find_created(self, marker: str) -> dict | None:
         rows = self._json(["issue", "list", "--repo", self.repository, "--state", "all", "--limit", "1000",
-                           "--json", "number,state,body,url,author,assignees"])
+                           "--json", "number,state,body,url,author,assignees,labels"])
         if not isinstance(rows, list) or len(rows) >= 1000:
             raise SyncError("工程 Issue 列表不完整")
         matches = [r for r in rows if marker in r.get("body", "").splitlines()
@@ -1034,11 +1065,37 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
             raise ItemWriteBlocked("同一建单意图匹配多个工程 Issue，需核对")
         return matches[0] if matches else None
 
+    def _alert_for_task(self, key):
+        from .health_issue import _stable_incident_id, incident_marker
+        kind, subject, reason = key.split(":", 2)
+        marker = incident_marker(_stable_incident_id(subject, subject if kind == "source" else "", reason))
+        alerts = [i for i in self._issues if marker in (i.get("body") or "").splitlines()
+                  and "robtaxi-health" in faults.labels(i)]
+        if len(alerts) != 1:
+            raise ItemWriteBlocked("故障未能唯一匹配自检告警")
+        try:
+            faults.validate_alert(alerts[0], key)
+        except DevelopmentError as exc:
+            raise ItemWriteBlocked(str(exc)) from exc
+        return alerts[0]
+
     def _apply_task(self, operation: dict) -> int:
         key = operation["incident_key"]
         number = int(operation.get("issue_number") or 0)
         issue = self._issue_by_number(number) if number else self._issue_for_key(key)
         action = operation["operation"]
+        if self.fault_lane:
+            if action != "ensure_task":
+                raise ItemWriteBlocked("工程验收与关闭由生产验收程序统一负责")
+            if operation.get("reopen") and not issue:
+                raise ItemWriteBlocked("原工程单身份无法核实，不能重复建单")
+            if key.count(":") != 2 or key.split(":")[0] not in {"source", "check"}:
+                raise ItemWriteBlocked("只接收自动健康自检记录")
+            alert = self._alert_for_task(key)
+            if number in faults.HISTORICAL and faults.REPAIR_LABEL not in faults.labels(issue):
+                raise ItemWriteBlocked("等待历史工程单迁移")
+            if issue and faults.labels(issue).intersection({"automation:human", "automation:paused"}):
+                raise ItemWriteBlocked("保留原工程单的人工暂停或待决策安排")
         active_matches = [i["number"] for i in self._issues if i.get("state") == "OPEN"
                           and _incident_marker(key) in i.get("body", "").splitlines()
                           and i.get("author", {}).get("login") == self.owner]
@@ -1075,11 +1132,37 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
             return self._json(["issue", "view", str(number), "--repo", self.repository, "--json", "state,assignees"])
 
         state = str(issue.get("state", "")).upper()
+        reopen_status = None
+        if self.fault_lane and operation.get("reopen"):
+            # 先核实可信交付已完成，再重开。人工关闭、过期计划不覆盖当前工程进度。
+            reopen_status = faults.load_fault(self.transport, issue)["status"]
+            if state == "CLOSED" and reopen_status != "已完成":
+                raise ItemWriteBlocked("原工程单缺少正式完成记录，不自动重开")
         if action == "ensure_task" and state == "CLOSED":
             if not operation.get("reopen"):
                 raise ItemWriteBlocked("工程任务已关闭，需重新评估是否重开")
             write("reopen", lambda: self._run(["issue", "reopen", str(number), "--repo", self.repository]),
                   lambda: live_issue().get("state") == "OPEN")
+        if self.fault_lane:
+            client = self.transport
+            faults.register(client, issue, key, alert, self._task_fields(operation))
+            if reopen_status == "已完成":
+                client.set_project_status(number, "待办")
+        else:
+            self._sync_project_fields(operation, number, url, write)
+        if action == "ensure_task" and not issue.get("assignees"):
+            write("assignee", lambda: self._run(["issue", "edit", str(number), "--repo", self.repository,
+                                                "--add-assignee", self.owner]),
+                  lambda: bool(live_issue().get("assignees")))
+        if action == "close" and state != "CLOSED":
+            write("close", lambda: self._run(["issue", "close", str(number), "--repo", self.repository,
+                                              "--reason", "completed"]),
+                  lambda: live_issue().get("state") == "CLOSED")
+        self._write_comment(number, self._sync_comment(operation), {**prefix, "kind": "sync_receipt"})
+        return number
+
+    def _sync_project_fields(self, operation, number, url, write):
+        action = operation["operation"]
         current = self._project_item(number)
         item_id = current.get("id") or write("add_to_project", lambda: self._ensure_project_item(number, url),
                                              lambda: self._live_item(number).get("id"))
@@ -1105,16 +1188,6 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
                 continue
             write("field:" + field, lambda: self._set_field(item_id, field, value),
                   lambda: self._live_item(number).get(slug) == value)
-        if action == "ensure_task" and not issue.get("assignees"):
-            write("assignee", lambda: self._run(["issue", "edit", str(number), "--repo", self.repository,
-                                                "--add-assignee", self.owner]),
-                  lambda: bool(live_issue().get("assignees")))
-        if action == "close" and state != "CLOSED":
-            write("close", lambda: self._run(["issue", "close", str(number), "--repo", self.repository,
-                                              "--reason", "completed"]),
-                  lambda: live_issue().get("state") == "CLOSED")
-        self._write_comment(number, self._sync_comment(operation), {**prefix, "kind": "sync_receipt"})
-        return number
 
     def apply(self, operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
@@ -1126,6 +1199,8 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
             number = int(operation.get("issue_number") or 0)
             if number and not self._issue_by_number(number):
                 raise SyncError(f"工程 Issue #{number} 不存在，已停止同步")
+            if self.fault_lane:
+                continue
             if operation["operation"] == "ensure_task":
                 for field, option in self._task_fields(operation).items():
                     if type(option) is int:
@@ -1140,7 +1215,7 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
         for operation in operations:
             try:
                 number = self._apply_task(operation)
-            except ItemWriteBlocked as exc:
+            except (ItemWriteBlocked, faults.FaultRecordError) as exc:
                 if not hasattr(self, "item_results"):
                     raise
                 item = next((i for i in self.item_results if i["incident_key"] == operation["incident_key"]), None)
@@ -1253,8 +1328,9 @@ def sync_main(args, guard=None, *, metadata=None) -> int:
             if item["incident_key"] == operation["incident_key"]:
                 item.update(status="blocked", reason="工程元数据批次待续做，已保存观察")
     blocked = [i for i in items if i["status"] == "blocked"]
-    source_complete = not any(i.get("source_id") for i in blocked) and not any(
-        i.get("source_id") for i in deferred_operations)
+    include_checks = getattr(client.transport, "lane", None) == "fault"
+    source_complete = not any(i.get("source_id") or (include_checks and i["incident_key"].startswith("check:"))
+                              for i in blocked + deferred_operations)
     review_status = decision.get("business_review", {})
     result = {
         "schema_version": SCHEMA_VERSION,
@@ -1282,10 +1358,13 @@ def sync_main(args, guard=None, *, metadata=None) -> int:
         source_rows = {r["incident_key"]: r for r in decision.get("observations", [])}
         source_rows.update(actions)
         for key, observation in source_rows.items():
-            if not observation.get("source_id"):
+            if not observation.get("source_id") and not (include_checks and key.startswith("check:")):
                 continue
             row = actions.get(key, observation)
             item = next((i for i in items if i["incident_key"] == key), {})
+            if include_checks and key not in actions and item.get("status") == "synced":
+                # 本期没有告警。生产程序判定抓取量、日期等未达标时，不能用本项阻止退修。
+                continue
             known = official.get("incidents", {}).get(key, {})
             issue = known.get("engineering_issue") or KNOWN_ENGINEERING_ISSUES.get((row["source_id"], row["reason_code"]))
             saved = item.get("status") == "synced"
@@ -1310,7 +1389,7 @@ def sync_main(args, guard=None, *, metadata=None) -> int:
                 and client.transport.policy.get("automatic_source_verifiers") is True):
             records = client.transport.events()
             for row in entries:
-                if not row["actionable"]:
+                if not row["actionable"] or not row["source_id"]:
                     continue
                 known = official.get("incidents", {}).get(row["incident_key"], {})
                 binding = {"issue": row["issue"], "source_id": row["source_id"], "incident_key": row["incident_key"],

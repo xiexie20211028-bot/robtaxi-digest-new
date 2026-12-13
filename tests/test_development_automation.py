@@ -71,14 +71,18 @@ def test_active_policy_uses_verified_pilot_and_budget_limits(policy):
     assert active["queue_order"] == "critical_then_priority_then_stage"
     assert active["automatic_source_verifiers"] is True
     assert active["activation_evidence"]["pilot_delivery"].endswith("/issues/69#issuecomment-6055183341")
-    for key in ("monthly_extra_fen", "paid_channels_enabled", "reserved_decisions", "protected_paths",
+    assert set(active["protected_paths"]) == set(policy["protected_paths"]) | {
+        "scripts/migrate_faults.py", "app/health_loop*.py", "app/health_issue.py"}
+    for key in ("monthly_extra_fen", "paid_channels_enabled", "reserved_decisions",
                 "high_impact_paths", "required_checks", "max_repair_attempts", "production_verifiers"):
         assert active[key] == policy[key]
 
 
 def test_codex_prompt_matches_scheduler():
     prompt = (ROOT / ".github/codex/codex-scheduled-prompt.txt").read_text()
-    assert "每日 10:30" in prompt
+    assert all(slot in prompt for slot in ("09:30", "11:00", "21:30"))
+    assert "每日 10:30" not in prompt
+    assert "--lane fault" in prompt and "--lane product" in prompt
     assert "gpt-5.6-sol" in prompt
     assert "app.development_cycle inspect" in prompt
     assert "codex exec" not in prompt

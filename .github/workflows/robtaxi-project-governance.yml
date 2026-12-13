@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  issues: read
   pull-requests: read
 
 jobs:
@@ -42,18 +43,15 @@ jobs:
           python-version: "3.11"
 
       - name: Verify Project task governance
+        id: governance
         env:
           ROBTAXI_PROJECT_READ_TOKEN: ${{ secrets.ROBTAXI_PROJECT_READ_TOKEN }}
-          GH_TOKEN: ${{ secrets.ROBTAXI_PROJECT_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # 首个治理 PR 的受信任 base 尚未包含校验器；合并后必须手动执行一次 postflight 验证。
           if [[ "${{ github.event_name }}" == "pull_request" && ! -f scripts/validate_project_task.py ]]; then
             echo "Bootstrap PR: trusted base has no governance validator yet."
             exit 0
-          fi
-          if [[ -z "$ROBTAXI_PROJECT_READ_TOKEN" ]]; then
-            echo "[project-task-gate] FAIL: [project-read-error] kind=authentication 无法读取 GitHub Project" >&2
-            exit 1
           fi
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             python3 scripts/validate_project_task.py --phase pr --event "$GITHUB_EVENT_PATH" --json
@@ -64,7 +62,7 @@ jobs:
       - name: Verify trusted autonomy contract and scope
         if: ${{ github.event_name == 'pull_request' }}
         env:
-          GH_TOKEN: ${{ secrets.ROBTAXI_PROJECT_READ_TOKEN }}
+          GH_TOKEN: ${{ steps.governance.outputs.fault == 'true' && github.token || secrets.ROBTAXI_PROJECT_READ_TOKEN }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           AUTOMATED: ${{ startsWith(github.head_ref, 'codex/development-') || contains(github.event.pull_request.labels.*.name, 'codex-development') }}

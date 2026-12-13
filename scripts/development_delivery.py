@@ -16,6 +16,7 @@ from app.development_cycle import active_claim, assert_trusted_checkout, initial
 from app.development_policy import DevelopmentError, digest, periods, require, reserve, timestamp, validate_contract
 from app.development_runtime import GitHub, repository_lock, run
 from app.development_recovery import RequestFailure, latest_checks, latest_required_checks
+from app.development_product import current_fault_events, fault_target_matches
 from app.development_budget import budgeted, impact_from_diff, require_independent, superseded_deliveries
 from scripts.validate_development_delivery import github_gate
 from scripts.validate_project_task import primary_task_reference_from_pr_body
@@ -47,9 +48,13 @@ def record_delivery(client: GitHub, policy: dict, merged: dict, issue: int, prod
     _append_once(client, receipt, control_events)
     if production["kind"] == "none":
         verified = {"event": "production_verified", "issue": issue,
+                    "lane": getattr(client, "lane", "legacy"), "run_id": getattr(client, "run_id", None),
                     "key": f"production:{merged['merge_commit_sha']}", "merge_sha": merged["merge_commit_sha"],
                     "result": "no_observation_required", "at": merged["merged_at"],
                     "contract_digest": contract_digest}
+        verified = next(({k: v for k, v in e.items() if not k.startswith("_")} for e in issue_events
+                         if e.get("event") == "production_verified" and e.get("issue") == issue
+                         and e.get("key") == verified["key"] and e.get("contract_digest") == contract_digest), verified)
         _append_once(client, verified, issue_events, issue)
         _append_once(client, verified, control_events)
         # 免生产观察仅验证本次交付。混合登记统一由正常验收入口逐份核验。
@@ -77,17 +82,24 @@ def recover_merged(client: GitHub, policy: dict, pr: dict, current_main: str) ->
     claim_event = active_claim(control_events, issue, datetime.now(timezone.utc))
     require(bool(claim_event), "恢复交付需要当前有效租约")
     require_owner(client, claim_event)
+    task = {}
+    if getattr(client, "lane", "legacy") in {"product", "fault"}:
+        task = client.task(issue)
+        require(task.get("lane") == client.lane, "禁止跨流程恢复交付")
+        require(not task.get("reopened_at") or timestamp(pr["merged_at"]) >= timestamp(task["reopened_at"]),
+                "复发前的旧交付不能用作本轮修复")
     pending = next((event for event in reversed(control_events)
                     if event.get("event") == "reserve" and event.get("kind") == "merge"
                     and event.get("pr") == pr["number"] and event.get("head_sha") == pr["head"]["sha"]), None)
     require(bool(pending), "没有可信合并预留，不能把手工合并登记为自动交付")
-    issue_events = client.events(issue)
+    issue_events = current_fault_events(task, client.events(issue))
     contracts = [event for event in issue_events if event.get("event") == "contract"
                  and event.get("producer") in {"codex-exec", "codex-scheduled"}
                  and (not pending.get("contract_digest") or digest(event["contract"]) == pending["contract_digest"])]
     require(bool(contracts), "已合并任务缺少执行说明")
     contract = contracts[-1]["contract"]
     validate_contract(contract, issue)
+    require(fault_target_matches(task, contract["production"]), "故障单恢复交付时必须按原始告警目标验收")
     comparison = client.api(f"repos/{policy['repository']}/compare/{pr['merge_commit_sha']}...{current_main}")
     require(comparison.get("status") in {"ahead", "identical"}, "已合并版本不在当前主分支历史中")
     return record_delivery(client, policy, pr, issue, contract["production"], digest(contract),
@@ -96,12 +108,62 @@ def recover_merged(client: GitHub, policy: dict, pr: dict, current_main: str) ->
 
 def delivery_lease(client: GitHub, events: list[dict], issue: int) -> dict:
     lease = active_claim(events, issue, datetime.now(timezone.utc))
-    require(bool(lease), "没有当前有效的90分钟任务租约")
+    require(bool(lease), "没有当前有效的任务租约")
     require_owner(client, lease)
     if budgeted(getattr(client, "policy", {})):
         require(client.budget.remaining() > 120, "剩余预算只允许收尾，停止合并")
     require(not any(e.get("event") == "release_freeze" and not e.get("resolved") for e in events), "生产严重异常尚未解除，发布冻结")
     return lease
+
+
+def prepare_repair(client: GitHub, policy: dict, number: int) -> dict:
+    """仅退回已领取的原 PR。对账后再续写原分支，不能在复核前推送 Ready 提交。"""
+    require(policy.get("split_dispatch") and policy["mode"] == "active"
+            and client.lane in {"fault", "product"}, "退修仅限已启用的分流定时任务")
+    base = assert_trusted_checkout(client)
+    endpoint = f"repos/{policy['repository']}/pulls/{number}"
+    pr = client.api(endpoint)
+    issue, _ = primary_task_reference_from_pr_body(pr["body"])
+    lease = delivery_lease(client, client.events(), issue)
+    require(lease.get("action") == "execute" and lease.get("repair_pr") == number
+            and lease.get("repair_base_sha") == base and lease.get("repair_branch", "").startswith(policy["branch_prefix"])
+            and lease.get("repair_head_sha"), "不是本次领取的原 PR 或代码基线已经变化")
+
+    def check_identity(current):
+        require(current["number"] == number and current["node_id"] == pr["node_id"]
+                and current["state"] == "open" and current.get("merged") is False
+                and current["head"]["repo"]["full_name"] == policy["repository"]
+                and current["head"]["ref"] == lease["repair_branch"] and current["head"]["sha"] == lease["repair_head_sha"]
+                and current["base"]["ref"] == "main" and current["base"]["sha"] == base
+                and primary_task_reference_from_pr_body(current["body"])[0] == issue,
+                "原 PR、主任务、分支或提交已经变化，停止退修")
+
+    check_identity(pr)
+    task = client.task(issue)
+    require(task["number"] == issue and task.get("lane") == client.lane and task["state"] == "OPEN"
+            and task["status"] == "开发中" and task.get("assignees") and not task.get("blockers")
+            and not set(task["labels"]).intersection({policy["labels"]["paused"], policy["labels"]["human"],
+                                                      "robtaxi-health", "health-alert"}), "任务已暂停或本次不可退修")
+    plans = [e["contract"] for e in current_fault_events(task, client.events(issue)) if e.get("event") == "contract"
+             and e.get("producer") in {"codex-exec", "codex-scheduled"}]
+    require(plans and digest(plans[-1]) == lease.get("contract_digest") and not plans[-1]["reserved_decisions"],
+            "退修合同已变化或有人工保留事项")
+    validate_contract(plans[-1], issue)
+    require(delivery_lease(client, client.events(), issue)["key"] == lease["key"], "退修租约已变化")
+    current = client.api(endpoint)
+    check_identity(current)
+    if not current["draft"]:
+        mutation = "mutation($pr:ID!){convertPullRequestToDraft(input:{pullRequestId:$pr}){pullRequest{id isDraft}}}"
+        try:
+            client.api("graphql", payload={"query": mutation, "variables": {"pr": pr["node_id"]}}, read_only=False)
+        except RequestFailure:
+            # 请求超时可能已经写入，只读回查，不在同轮重发。
+            pass
+        current = client.api(endpoint)
+        check_identity(current)
+    require(current["draft"] is True, "尚未确认原 PR 转为草稿，禁止推送退修提交")
+    return {"action": "prepare-repair", "issue": issue, "pr": number, "draft": True, "claim_key": lease["key"],
+            "head_sha": lease["repair_head_sha"], "base_sha": base, "branch": lease["repair_branch"]}
 
 
 def waiting_for_ci(client, issue: int, pr: dict, lease: dict) -> dict:
@@ -111,6 +173,21 @@ def waiting_for_ci(client, issue: int, pr: dict, lease: dict) -> dict:
                "at": datetime.now(timezone.utc).isoformat(), "summary": "必要检查尚未完成；下次从同一 PR 继续"}
     _append_once(client, receipt, client.events(issue), issue)
     return receipt
+
+
+def check_delivery_base(client: GitHub, pr: dict, issue: int, lease: dict, base: str | None, observed: str | None) -> None:
+    if not base or observed == base:
+        return
+    head = pr["head"]["sha"]
+    event = {"event": "run_failed", "stage": "blocked", "issue": issue,
+             "key": f"ci-failed:{lease['key']}:{head}", "head_sha": head,
+             "claim_key": lease["key"], "pr": pr["number"], "base_sha": base,
+             "observed_base_sha": observed, "refresh_required": True,
+             "failed_checks": [], "reason": "ci_failed", "changed": False,
+             "at": datetime.now(timezone.utc).isoformat(),
+             "summary": "主分支已变化，保留原 PR 并同步代码、重新测试和独立复核"}
+    _append_once(client, event, client.events(issue), issue)
+    require(False, event["summary"])
 
 
 def wait_for_ci(client: GitHub, policy: dict, pr: dict, issue: int, lease: dict, *, ready_at: str | None = None,
@@ -123,6 +200,7 @@ def wait_for_ci(client: GitHub, policy: dict, pr: dict, issue: int, lease: dict,
             client.budget.check()
         current = client.api(f"repos/{policy['repository']}/pulls/{pr['number']}")
         require(current["head"]["sha"] == pr["head"]["sha"], "等待CI期间PR提交变化，旧复核失效")
+        check_delivery_base(client, current, issue, lease, base_sha, current["base"].get("sha", base_sha))
         checks = client.api(f"repos/{policy['repository']}/commits/{pr['head']['sha']}/check-runs?per_page=100")
         require(checks.get("total_count", 0) <= 100, "检查列表不完整")
         rows = [c for c in checks.get("check_runs", []) if c.get("head_sha") == pr["head"]["sha"]]
@@ -131,7 +209,7 @@ def wait_for_ci(client: GitHub, policy: dict, pr: dict, issue: int, lease: dict,
         if ready_at:
             rows = [c for c in rows if c.get("name") != "project-task-gate" or not c.get("started_at")
                     or timestamp(c["started_at"]) >= timestamp(ready_at)]
-        if only_ready_gate:
+        if only_ready_gate or (base_sha and getattr(client, "lane", None) in {"fault", "product"}):
             from app.development_project_gate import is_ready_gate_check
             rows = [c for c in rows if c.get("name") != "project-task-gate"
                     or is_ready_gate_check(client, c, pr["number"], pr["head"]["sha"], base_sha)]
@@ -210,7 +288,7 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
     # 等待后重新核对正式授权和复核，不能用等待前的快照合并。
     pr = client.api(f"repos/{policy['repository']}/pulls/{number}")
     require(pr["head"]["sha"] == head and not pr["draft"], "PR已变化或恢复草稿")
-    require(client.main_sha() == base, "主分支变化；重新复核后交付")
+    check_delivery_base(client, pr, result["issue"], claim_event, base, client.main_sha())
     result = github_gate(client, policy, pr, base, head)
     if recovery:
         task["open_pr"]["isDraft"] = pr["draft"]
@@ -225,7 +303,8 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
     now = datetime.now(timezone.utc)
     # 不使用 --admin / --auto。严格分支保护仍需由启用验收确认，不能绕过未解决讨论/最新基线要求。
     readiness = json.loads(client.gh_read("pr", "view", str(number), "--repo", policy["repository"], "--json", "mergeStateStatus,headRefOid"))
-    require(readiness["headRefOid"] == head and readiness["mergeStateStatus"] == "CLEAN" and client.main_sha() == base, "PR/主分支变化或合并门禁尚未满足")
+    check_delivery_base(client, pr, result["issue"], claim_event, base, client.main_sha())
+    require(readiness["headRefOid"] == head and readiness["mergeStateStatus"] == "CLEAN", "PR变化或合并门禁尚未满足")
     day, _ = periods(now)
     impact = None
     if budgeted(policy):
@@ -233,7 +312,8 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
         if "sources.json" in result["paths"]:
             before = json.loads(run(["git", "show", f"{base}:sources.json"], cwd=ROOT))
             after = json.loads(run(["git", "show", f"{result['merge_tree']}:sources.json"], cwd=ROOT))
-        impact = impact_from_diff(result["paths"], before=before, after=after)
+        impact = impact_from_diff(result["paths"], before=before, after=after,
+                                  split_outputs=getattr(client, "lane", None) in {"fault", "product"})
         require(result["production"]["kind"] != "none" or not impact, "业务改动不能以免生产观察合同关闭")
         require_independent(impact, events, result["issue"])
         supersedes = superseded_deliveries(events, result["issue"], result["production"])
@@ -268,6 +348,7 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", required=True, type=int)
+    parser.add_argument("--prepare-repair", action="store_true", help="只将本次 execute 认领的原 PR 转为草稿，供后续退修")
     parser.add_argument("--run-id", default=os.environ.get("CODEX_THREAD_ID", ""))
     args = parser.parse_args()
     try:
@@ -275,7 +356,8 @@ def main() -> int:
         with repository_lock(policy["repository"]):
             client = GitHub(policy)
             initialize_run(client, policy, args.run_id)
-            print(json.dumps(merge(client, policy, args.pr), ensure_ascii=False))
+            action = prepare_repair if args.prepare_repair else merge
+            print(json.dumps(action(client, policy, args.pr), ensure_ascii=False))
         return 0
     except (DevelopmentError, OSError, ValueError, KeyError) as exc:
         print(f"[development-delivery] STOP: {exc}", file=sys.stderr)

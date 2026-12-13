@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from app.development_policy import (DevelopmentError, check_fresh, classify_change, digest, periods,
                                     require, timestamp, validate_contract, validate_policy, verify_review)
 from app.development_runtime import GitHub, run
+from app.development_product import current_fault_events, fault_target_matches, product_binding, verify_product_review
 from scripts.validate_project_task import primary_task_reference_from_pr_body
 
 
@@ -63,22 +64,35 @@ def local_gate(contract: dict, policy: dict, base: str, head: str, *, priority: 
 
 def github_gate(client: GitHub, policy: dict, pr: dict, base: str, head: str) -> dict:
     require(pr.get("base", {}).get("ref") == "main", "自动交付只允许主分支")
+    require(pr["base"].get("sha", base) == base, "主分支已变化，需要重新测试和复核")
     require(pr.get("head", {}).get("repo", {}).get("full_name") == policy["repository"], "自动交付不接收 fork")
     require(pr.get("head", {}).get("sha") == head, "PR 当前提交与待验收版本不一致")
     issue, keyword = primary_task_reference_from_pr_body(pr.get("body", ""))
     task = client.task(issue)
     require(task is not None and task["state"] == "OPEN" and task["status"] == "待验证", "非 Draft 自动 PR 必须关联待验证的开放工程任务")
+    if getattr(client, "lane", "legacy") in {"product", "fault"}:
+        require(task.get("lane") == client.lane, "禁止跨流程交付任务")
     require(task["type"] != "Epic" and task["assignees"] > 0 and not task["blockers"], "任务类型/负责人/实际依赖不允许交付")
     require(not set(task["labels"]).intersection({"robtaxi-health", "health-alert", policy["labels"]["human"], policy["labels"]["paused"]}), "健康证据或人工保留/暂停任务不能自动交付")
-    events = client.events(issue)
+    events = current_fault_events(task, client.events(issue))
     contracts = [e for e in events if e.get("event") == "contract" and
                  e.get("producer") in {"codex-exec", "codex-scheduled"}]
     require(bool(contracts), "Issue 没有 Codex 生成的执行说明")
     contract = contracts[-1]["contract"]
     validate_contract(contract, issue)
+    require(fault_target_matches(task, contract["production"]), "故障单必须按原始告警目标验收")
+    if policy.get("split_dispatch"):
+        # 草稿可以补足缺失的约定。一旦有可执行的正式标准，重新规划不得降级或取消验收。
+        for previous in contracts[:-1]:
+            original = previous["contract"]
+            if product_binding(original, issue):
+                require(contract["production"] == original["production"] and contract["acceptance"] == original["acceptance"],
+                        "已经确定验收标准，自动重试不能改写")
+    product = False
     if policy.get("schema_version") == "robtaxi-autonomy-policy-v3" and contract["production"]["kind"] != "none":
         from app.development_budget import verifier_for_task
-        registration = verifier_for_task(policy, issue, client.events())
+        registration = verifier_for_task(policy, issue, client.events(), contract)
+        product = registration.get("contract_digest") == digest(contract)
         require(registration.get("kind") == contract["production"]["kind"]
                 and (contract["production"]["kind"] != "source" or registration.get("source_id") == contract["production"].get("source_id")),
                 "缺少与本任务及来源绑定的可信验收器")
@@ -89,9 +103,14 @@ def github_gate(client: GitHub, policy: dict, pr: dict, base: str, head: str) ->
         require(not re.search(r"(?i)\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#" + str(issue) + r"\b", pr.get("body", "")), "PR 正文另有提前关闭任务的关键词")
     result = local_gate(contract, policy, base, head, priority=task["priority"], route=task["route"],
                         project_risk=task.get("risk"))
-    if result["risk"] == "High":
+    if contract["production"]["kind"] == "none" and policy.get("split_dispatch"):
+        from app.development_budget import impact_from_diff
+        require(not impact_from_diff(result["paths"]), "业务改动不能免于生产验收")
+    if product:
+        verify_product_review(events, contract, head, base, pr["created_at"])
+    elif result["risk"] == "High":
         reviews = [e for e in events if e.get("event") == "review"]
-        require(bool(reviews), "高影响改动需 Codex 独立复核")
+        require(bool(reviews), "缺少 Codex 独立复核")
         verify_review(reviews[-1], contract, head, base)
         require(periods(timestamp(reviews[-1]["_created_at"]))[0] > periods(timestamp(pr["created_at"]))[0],
                 "高影响改动必须由下一天的独立 Codex 运行复核")

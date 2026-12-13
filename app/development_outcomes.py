@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import re
 
-from .development_budget import pending_deliveries
-from .development_policy import DevelopmentError, digest, require, timestamp
+from .development_budget import pending_deliveries, verification_matches
+from .development_digest import LANES, daily_requests, escalation, render_digest, schedule_streak, track_stalls
+from .development_policy import DevelopmentError, digest, production_status, require, timestamp
 
 BEIJING = timezone(timedelta(hours=8))
 SCHEMA = "robtaxi-development-outcome-v1"
@@ -67,6 +68,19 @@ def recover_incidents(events: list[dict], official: dict | None = None) -> dict:
     return {"incidents": incidents, "origins": origins, "complete": bool((official or {}).get("complete"))}
 
 
+def _live_verified(delivery: dict, event: dict) -> bool:
+    """免观察、离线回放及证据不完整的结果不能算作线上验收。"""
+    production, evidence = delivery.get("production") or {}, event.get("evidence")
+    if (production.get("kind") not in {"task", "source"} or production.get("mode") == "offline_replay"
+            or not isinstance(evidence, list) or not evidence):
+        return False
+    try:
+        return verification_matches(delivery, event) and production_status(
+            {"issue": event["issue"], "production": production}, event["merge_sha"], evidence) == "complete"
+    except (DevelopmentError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def progress_evidence(tasks: list[dict], events: list[dict], run_started: dict, now: datetime) -> list[dict]:
     """只统计本轮绑定动作；GitHub实际人工合并单列，快照差异不是开发证据。"""
     start, run_id = timestamp(run_started["at"]), run_started["run_id"]
@@ -86,6 +100,7 @@ def progress_evidence(tasks: list[dict], events: list[dict], run_started: dict, 
             if not at or not start <= timestamp(at) <= now:
                 continue
             mode, valid = "automatic", False
+            online = False
             bound = e.get("run_id") == run_id
             contract_digest = e.get("contract_digest")
             if kind == "contract":
@@ -111,10 +126,24 @@ def progress_evidence(tasks: list[dict], events: list[dict], run_started: dict, 
                     valid = any(d.get("event") == "delivery" and d.get("merge_sha") == e.get("merge_sha")
                                 and d.get("contract_digest") == contract_digest for d in history)
                 valid = valid and sha(e.get("merge_sha"))
+                if valid and run_started.get("lane") in LANES:
+                    if kind == "historical_production_verified":
+                        facts = next(a["facts"] for a in history if a.get("event") == "historical_delivery_adopted"
+                                     and a.get("key") == e["adoption_key"] and a.get("issue") == number)
+                        delivery = {**facts, "adoption_key": e["adoption_key"], "issue": number}
+                    else:
+                        delivery = next((d for d in history if d.get("event") == "delivery"
+                                         and d.get("merge_sha") == e["merge_sha"]
+                                         and d.get("contract_digest") == contract_digest), {})
+                    online = _live_verified(delivery, e)
+                    production = delivery.get("production") or {}
+                    valid = (online or production.get("kind") == "none" or
+                             (production.get("mode") == "offline_replay" and
+                              (e.get("offline_evidence") or {}).get("acceptance_passed") is True))
             token = identity(e)
             if valid and token not in seen and token not in old:
                 seen.add(token)
-                records.append({"issue": number, "type": mode, "stage": e.get("stage") or kind,
+                records.append({"issue": number, "type": mode, "stage": e.get("stage") or kind, "online": online,
                     "key": e.get("key"), "head_sha": e.get("head_sha"), "merge_sha": e.get("merge_sha"),
                     "contract_digest": contract_digest, "at": at, "url": e.get("_comment_url")})
         pr = task.get("awaiting_production") or {}
@@ -212,9 +241,11 @@ def delivery_status(tasks: list[dict], events: list[dict], *, inventory_complete
 
 
 def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, events: list[dict],
-                  run_started: dict, now: datetime, workflow: str, trigger: str = "manual", pilot_task: dict | None = None) -> dict:
+                  run_started: dict, now: datetime, workflow: str, trigger: str = "manual", pilot_task: dict | None = None,
+                  valid_opportunity: bool = True) -> dict:
     run_id = run_started["run_id"]
-    if run_started.get("one_off_test_at"):
+    lane = run_started.get("lane", "legacy")
+    if run_started.get("one_off_test_at") or (lane in LANES and run_started.get("trigger") == "manual"):
         trigger = "manual"
     day = now.astimezone(BEIJING).date().isoformat()
     complete = (receipt.get("complete") is True and receipt.get("mode") == "apply"
@@ -232,10 +263,10 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
     if complete and review_status.get("status") in {"pending", "unmatched", "invalid"}:
         complete, partial = False, True
     partial = partial or (source_complete and not complete)
-    deadline = production_deadline(workflow, now)
+    deadline = production_deadline(workflow, now) if lane != "product" else None
     current_data = decision.get("date_bj") == day and decision.get("run_evidence", {}).get("event_name") == "schedule"
-    evidence_status = "current" if current_data else "waiting" if now < deadline else "overdue"
-    recovered = state.get("health_context") or recover_incidents(events, receipt.get("official_state"))
+    evidence_status = "current" if current_data else "waiting" if deadline and now < deadline else "overdue"
+    recovered = {} if lane == "product" else state.get("health_context") or recover_incidents(events, receipt.get("official_state"))
     known = dict(recovered.get("incidents", {}))
     # 本轮未经保存的healthy声明不能清除先前已知critical。
     for key, row in receipt.get("official_state", {}).get("incidents", {}).items():
@@ -260,8 +291,16 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
         requests.append({"decision_id": "pilot_complete_awaiting_activation", "owner": policy["project_owner"],
                          "reason": "试点已完成，合格任务全队列开放待处理", "severity": "warning"})
     pending = decision_state(events, requests, now)
+    if lane in LANES and policy.get("mode") == "active":
+        pending = [r for r in pending if r["decision_id"] != "pilot_complete_awaiting_activation"]
     tasks = []
-    for task in state.get("tasks", []):
+    inventory = list(state.get("tasks", []))
+    if lane in LANES:
+        # 关闭后故障单已从开放清单消失，只补回同一入口、同一轮的正式验收事件。
+        missing = {e["issue"] for e in events if e.get("event") in {"production_verified", "historical_production_verified"}
+                   and e.get("lane") == lane and e.get("run_id") == run_id} - {t["number"] for t in inventory}
+        inventory.extend({"number": n} for n in sorted(missing))
+    for task in inventory:
         history = [*task.get("events", []), *(e for e in events if e.get("issue") == task["number"])]
         merged = {e.get("key") or digest(e): e for e in history}
         tasks.append({**task, "events": list(merged.values())})
@@ -275,9 +314,13 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
     verified_issues = sorted({e["issue"] for e in evidence if e["type"] == "acceptance"})
     developed_issues = sorted({e["issue"] for e in evidence if e["type"] == "automatic" and e["stage"] == "code_changed"})
     eligible = bool(state.get("next_action")) and not pilot_complete
-    deliveries = delivery_status(tasks, events, inventory_complete=state.get("delivery_inventory_complete", True))
+    delivery_events = events
+    if lane in LANES:
+        numbers = {t["number"] for t in tasks}
+        delivery_events = [e for e in events if e.get("issue") in numbers]
+    deliveries = delivery_status(tasks, delivery_events, inventory_complete=state.get("delivery_inventory_complete", True))
     waiting = deliveries["waiting_production"]
-    stalled_count = 0 if progress or not eligible or not (complete or partial) else int(previous.get("stalled_count") or 0) + 1
+    stalled_count = 0 if lane in LANES or progress or not eligible or not (complete or partial) else int(previous.get("stalled_count") or 0) + 1
     if not complete and not partial:
         conclusion = "inspection_incomplete"
     elif evidence_status == "overdue":
@@ -306,14 +349,14 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
               "本轮已进入预算收尾" if state.get("budget_seconds_remaining", 99999) is not None and state.get("budget_seconds_remaining", 99999) <= 120 else
               "试点完成，合格队列开放待处理" if pilot_complete else "存在合格任务但没有新阶段证据" if eligible else
               "已有交付等待原验收" if waiting else "；".join(dict.fromkeys(e["reason"] for e in state.get("excluded", [])))[:250] or "当前没有通过门禁的任务")
-    return {"schema_version": SCHEMA, "result_revision": 3, "run_id": run_id, "trigger": trigger, "day": day,
+    result = {"schema_version": SCHEMA, "result_revision": 3, "run_id": run_id, "trigger": trigger, "day": day,
             "recovered_runs": [{k: e.get(k) for k in ("run_id", "reason", "last_stage", "last_evidence", "production_run_id", "next_action")}
                                for e in events if e.get("event") == "run_expired" and e.get("recovered_by") == run_id],
             "started_at": run_started["at"], "finished_at": now.isoformat(), "conclusion": conclusion,
             "inspection": "complete" if complete else "partial" if partial else "incomplete", "evidence_status": evidence_status,
             "blocked_incidents": receipt.get("blocked_incidents", []), "review_available": decision.get("run_evidence", {}).get("review_available"),
             "production_run_id": decision.get("run_id"), "production_date": decision.get("date_bj"),
-            "production_commit": decision.get("run_evidence", {}).get("commit_sha"), "production_deadline": deadline.isoformat(),
+            "production_commit": decision.get("run_evidence", {}).get("commit_sha"), "production_deadline": deadline.isoformat() if deadline else None,
             "health_severity": severity, "active_incidents": [{"key": r.get("incident_key"), "severity": r.get("severity")} for r in active],
             "health_evidence_status": "current" if current_data and source_complete else "last_known" if active else "unknown",
             "incident_count_known": bool(complete or recovered.get("complete")),
@@ -324,13 +367,46 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
             "manual_deliveries": [e for e in evidence if e["type"] in {"manual", "external"}],
             "requires_attention": bool(active or pending or stalled_count >= 2 or not complete or evidence_status == "overdue"),
             "budget_seconds_remaining": state.get("budget_seconds_remaining"),
-            "production_opportunity": {"expected_by": deadline.isoformat(), "status": evidence_status},
+            "production_opportunity": {"expected_by": deadline.isoformat() if deadline else None, "status": evidence_status},
             "progress_issues": progress, **deliveries, "eligible": eligible,
             "merged_issues": merged_issues, "verified_issues": verified_issues, "developed_issues": developed_issues,
             "advancement_reason": reason,
             "next_action": state.get("next_action"), "excluded": state.get("excluded", []),
             "pending_decisions": pending, "stalled_count": stalled_count, "task_versions": versions,
             "notification_receipts": list(receipts.values())}
+    if lane in LANES:
+        holds = {e["key"]: {"issue": task["number"], "reason": e["reason"]} for task in tasks
+                 for e in task["events"] if lane == "product" and e.get("event") == "intake_hold"
+                 and e.get("run_id") == run_id and e.get("issue") == task["number"]}
+        requeued = {e["issue"] for e in events if e.get("lane") == lane and e.get("run_id") == run_id
+                    and e.get("event") in {"production_requeue", "historical_production_requeue"}}
+        changed_issues = set(progress) | requeued
+        result.update(lane=lane, slot=run_started["slot"], result_revision=4, intake_holds=list(holds.values()),
+                      schedule_streak=schedule_streak(events, timestamp(run_started["at"])),
+                      requeued=sorted(requeued),
+                      titles={str(t["number"]): t["title"][:26] for t in tasks
+                              if t.get("title") and t["number"] in changed_issues},
+                      online_verified=sorted({e["issue"] for e in evidence if e.get("online")}),
+                      new_faults=[key for key, row in decision.get("incidents", {}).items()
+                                  if source_complete and current_data and decision.get("run_id") and row.get("occurrence_count") == 1
+                                  and row.get("last_run_id") == decision.get("run_id") and not key.startswith("review:")
+                                  and row.get("lifecycle") == "open"])
+        if lane == "product":
+            result.update(inspection="not_applicable", source_inspection="not_applicable",
+                          evidence_status="not_applicable", production_opportunity=None,
+                          requires_attention=bool(pending or holds))
+            if progress:
+                result.update(conclusion="progress", advancement_reason="已有正式进度记录")
+            elif waiting:
+                result.update(conclusion="waiting_production", advancement_reason="已合并，等待生产验证")
+            elif eligible:
+                result.update(conclusion="no_progress", advancement_reason="已选出需求，等待本轮进度证据")
+            else:
+                result.update(conclusion="no_eligible_task", advancement_reason="当前没有可领取需求")
+        track_stalls(result, tasks, events, valid=valid_opportunity and trigger == "schedule"
+                     and (lane == "product" or complete or partial)
+                     and state.get("delivery_inventory_complete", True))
+    return result
 
 
 LABELS = {"budget_exhausted": "预算收尾，剩余工作待核验", "execution_failed": "研发执行失败", "inspection_incomplete": "巡检未完成", "inspection_partial": "巡检部分完成", "evidence_overdue": "生产证据过期", "progress": "研发有进展",
@@ -339,6 +415,8 @@ LABELS = {"budget_exhausted": "预算收尾，剩余工作待核验", "execution
 
 
 def render_outcome(result: dict) -> str:
+    if result.get("lane") in LANES:
+        return render_digest(result["day"], [result], single_run=True, streak=result.get("schedule_streak"))
     pending = result["pending_decisions"]
     health_label = {"healthy": "正常", "warning": "警告", "error": "异常", "critical": "严重异常", "unknown": "未知"}
     evidence_label = {"unchecked": "本轮未核验", "current": "本期已取得", "waiting": "等待本期产物", "overdue": "已过期"}
@@ -421,15 +499,17 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
                     "缺少本轮正式登记与原截止，不能写收尾")
         trusted = True
         trigger = trigger or client.run_started.get("trigger", "manual")
-        decision = optional_json(decision_path, "decision.json")
-        receipt = optional_json(health_sync_path, "health-sync.json")
+        product = client.run_started.get("lane") == "product"
+        decision = {} if product else optional_json(decision_path, "decision.json")
+        receipt = {} if product else optional_json(health_sync_path, "health-sync.json")
         state_error = None
         pilot = None
         events = []
         try:
             if quick:
                 # 阶段刚取得的正式快照可以沿用。未读取总盘时，只展示控制账本里能证明的任务。
-                numbers = sorted({e["issue"] for e in formal_events if type(e.get("issue")) is int})
+                numbers = [] if client.run_started.get("lane") in LANES else sorted(
+                    {e["issue"] for e in formal_events if type(e.get("issue")) is int})
                 state = {**(cached_state or {"tasks": [{"number": n} for n in numbers], "next_action": None,
                                              "delivery_inventory_complete": False}), "events": formal_events}
             else:
@@ -445,7 +525,7 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
             state_error = type(exc).__name__
             state["delivery_inventory_complete"] = False
         official = receipt.get("official_state", {})
-        if not quick and hasattr(client, "api") and not official.get("complete"):
+        if not product and not quick and hasattr(client, "api") and not official.get("complete"):
             try:
                 from .health_loop_sync import GhMetadataClient, SyncError
                 metadata = GhMetadataClient(); metadata.transport = client
@@ -454,7 +534,8 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
             except (DevelopmentError, OSError, ValueError, KeyError, SyncError):
                 # 仍保留正式队列中的已知异常，总数标未知；不把读取失败变成零事故。
                 official = {}
-        state["health_context"] = recover_incidents(events, official)
+        if not product:
+            state["health_context"] = recover_incidents(events, official)
         if not quick and hasattr(client, "paginate"):
             for task in state.get("tasks", []):
                 pr = task.get("awaiting_production") or {}
@@ -469,7 +550,9 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
         state["budget_seconds_remaining"] = max(0, client.budget.remaining())
         result = build_outcome(policy=client.policy, state=state, decision=decision, receipt=receipt,
             events=events, run_started=client.run_started, now=datetime.now(timezone.utc),
-            workflow=(ROOT / ".github/workflows/robtaxi-digest-pages.yml").read_text(), trigger=trigger, pilot_task=pilot)
+            valid_opportunity=outcome not in {"failed", "budget_exhausted"} and not (error or state_error),
+            workflow="" if product else (ROOT / ".github/workflows/robtaxi-digest-pages.yml").read_text(),
+            trigger=trigger, pilot_task=pilot)
         if quick and cached_state is None:
             result.update(progress_inventory_complete=False, eligible=None, stalled_count=None)
             if not receipt:
@@ -493,15 +576,15 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
         (directory / "daily.md").write_text(render_outcome(result))
         try:
             if formal_events is None:
-                publish_outcome(client, result, notification)
+                published = publish_outcome(client, result, notification)
             else:
-                publish_outcome(client, result, notification, events=formal_events)
+                published = publish_outcome(client, result, notification, events=formal_events)
             context["formal_report"] = True
-            if result["trigger"] == "schedule" and (not quick or client.budget.remaining() > 120):
+            if result["trigger"] == "schedule" and published.get("request_dispatch", True) and (not quick or client.budget.remaining() > 120):
                 client.gh("workflow", "run", "robtaxi-agent-review.yml", "--repo", client.policy["repository"],
                           "--ref", "main", "-f", "notification_only=true")
                 context["notification_dispatch"] = "requested"
-            elif result["trigger"] == "schedule":
+            elif result["trigger"] == "schedule" and published.get("request_dispatch", True):
                 context["notification_dispatch"] = "pending_cloud_outbox"
         except (DevelopmentError, OSError, ValueError, KeyError) as exc:
             # 待发送记录若已写入，既有云端复盘会补偿；响应未知不能重发dispatch。
@@ -547,6 +630,19 @@ def publish_outcome(client, result: dict, notification_factory, *, events: list[
     if result.get("trigger") != "schedule":
         # 手动协助不抢占正式日报名额，也不冒充计划提醒已入队。
         return result
+    if result.get("lane") in LANES:
+        ledger = list(events)
+        if not prior:
+            ledger.append({"event": "run_outcome", "result": result})
+        requests = list(daily_requests(ledger, notification_factory, timestamp(result["finished_at"])))
+        alert = escalation(result, reminders_to_record, notification_factory)
+        if alert and not any(e.get("key") == alert["key"] for e in events):
+            requests.append(alert)
+        for request in requests:
+            client.append(request)
+        for reminder in reminders_to_record:
+            client.append(reminder)
+        return {**result, "request_dispatch": bool(requests)}
     # 同日只生成第一条日报；当日后续严重变化使用独立异常事件。
     daily = notification_factory(f"daily:{result['day']}", render_outcome(result))
     if not any(e.get("key") == daily["key"] for e in events):

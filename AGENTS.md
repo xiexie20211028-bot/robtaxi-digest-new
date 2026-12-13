@@ -1,6 +1,6 @@
 # Robotaxi Digest 开发 Agent 工作流
 
-本仓库服务一名没有软件工程基础的个人用户。GitHub Project **Robotaxi Digest 产品研发总盘** 是任务池和排期来源；GitHub Issue 是每次代码工作的主任务。
+本仓库服务一名没有软件工程基础的个人用户。GitHub Project **Robotaxi Digest 产品研发总盘** 是需求、优化及技术债的任务池和排期来源，故障使用单独登记的 GitHub 修复单；GitHub Issue 是每次代码工作的主任务。
 
 ## 产品定位与用户原则
 
@@ -29,8 +29,8 @@ Agent 负责完成 Git 和 GitHub 技术操作，并主动使用非技术语言�
 
 在修改 Git 跟踪文件以实现 Bug、需求、优化、技术债或监控任务前，必须：
 
-1. 检查总盘和 GitHub Issues 是否已有同一事项；优先复用已有 Issue。
-2. 使用正式仓库 Issue（不能使用 Project Draft）作为主任务，并确认它已加入总盘。
+1. 需求检查总盘和 GitHub Issues，故障按告警及工程单关联复用原任务。
+2. 使用正式仓库 Issue（不能使用 Project Draft）作为主任务，需求确认已加入总盘。故障须有可信告警和 robtaxi-repair 登记，按故障规则独立验证。
 3. 填写 Status、Priority、Task Type、Change Risk、Target、Route 和 Assignee；只有实际存在时才填写 `Blocked by`。
 4. 普通任务至少写清“问题或目标”和可验证的“验收标准”；Medium/High 按治理手册补充必要证据、验证或风险说明。
 5. 确认没有开放的 `Blocked by`，将状态设为“开发中”，并运行：
@@ -39,7 +39,7 @@ Agent 负责完成 Git 和 GitHub 技术操作，并主动使用非技术语言�
    python3 scripts/validate_project_task.py --issue <number-or-url> --phase preflight
    ```
 
-校验失败、GitHub/Project 不可访问或没有明确用户授权时，停止 push、PR Ready、合并和上线。已获明确授权的任务仅可在隔离工作区做本地修改和测试，待登记恢复后再继续交付。
+校验失败、GitHub 或任务所需的大盘不可访问或没有明确用户授权时，停止 push、PR Ready、合并和上线。已获明确授权的任务仅可在隔离工作区做本地修改和测试，待登记恢复后再继续交付。
 
 ## 风险与授权
 
@@ -64,8 +64,8 @@ Agent 负责完成 Git 和 GitHub 技术操作，并主动使用非技术语言�
 
 - Codex 桌面端定时任务读取既有运行产物，遵循[健康闭环规则](.github/codex/robtaxi-health-loop.md)，不得手动触发生产工作流。通用研发另遵循[Codex 执行手册](.github/codex/robtaxi-codex-execution.md)和最新主分支 `.github/robtaxi-autonomy.json`。
 - 阶段 A 只做确定性事件去重、工程任务复用和恢复验证，**不得自动修改代码、创建 Ready PR、合并或上线**。
-- Codex 是每日 10:30 研发健康闭环的唯一调度器；旧 WorkBuddy 任务必须保持暂停，不得新增同目的 GitHub Actions。
-- `.local/` 只是可丢弃缓存。自动复用、重开或关闭任务前必须从 GitHub Issue、Project、合并 PR 和生产运行 ID 重建正式状态；重建不完整时 fail closed。
+- Codex 分两条流程调度研发。北京时间 09:30、21:30 故障修复各 25 分钟，11:00 需求开发 40 分钟。原单任务保留暂停配置；旧 WorkBuddy 任务必须保持暂停，不得新增同目的 GitHub Actions。
+- `.local/` 只是可丢弃缓存。自动复用、重开或关闭任务前必须从 GitHub Issue、需求所需的 Project、合并 PR 和生产运行 ID 重建正式状态；重建不完整时 fail closed。
 - 新策略与旧单信源阶段 B 配置互斥；不得叠加授权。`shadow` 只做交接模拟，`pilot` 只做一个已指定任务，真实生产验收后才能 `active`。
 - 定时提示和手册是标准方法，不是权限系统；确定性脚本校验范围、方案有效性、租约、预算与复核，执行者不能通过修改测试基线、降低门槛、停用信源获得通过。
 - 普通技术问题由双方自行处理；只有保留事项、明确产品取舍或真实无法继续的阻塞需要用户。不得把未实现/未验收的宿主能力写成已启用。
