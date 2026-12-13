@@ -75,6 +75,9 @@ def source_inputs(client, run: dict) -> tuple[dict | None, dict | None]:
     artifacts = run["_artifacts"] if "_artifacts" in run else pages(client, f"repos/{client.repo}/actions/runs/{run['id']}/artifacts", "artifacts")
     run["_artifacts"] = artifacts
     report, report_hash = artifact_json(client, run, artifacts, "robtaxi-notify", "run_report.json")
+    if report is None:
+        # 部署或推送跳过时，自检使用同一运行的基础报告。下方仍核对自检记录的文件摘要。
+        report, report_hash = artifact_json(client, run, artifacts, "robtaxi-base", "artifacts/reports/*/run_report.json")
     health, _ = artifact_json(client, run, artifacts, "robtaxi-health", "health_report.json")
     if health is None or report is None:
         return None, None

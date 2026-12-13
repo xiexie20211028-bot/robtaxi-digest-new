@@ -226,11 +226,34 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                         and event.get("merge_sha") == (merged_pr.get("mergeCommit") or {}).get("oid")]
             if plans and (not deliveries or (task.get("contract", {}).get("production", {}).get("kind") == "none" and not verified)):
                 task["delivery_recovery"] = True
+            if lane != "legacy" and plans:
+                # 主任务、控制单和状态是三次独立写入。合并已确认时只补回执，不能重做原改动。
+                reservation = next((e for e in reversed(events) if e.get("event") == "reserve"
+                                    and e.get("kind") == "merge" and e.get("issue") == task["number"]
+                                    and e.get("pr") == merged_pr["number"] and e.get("head_sha") == merged_pr["headRefOid"]
+                                    and e.get("contract_digest") == task["contract_digest"]), None)
+                if reservation:
+                    def recorded(book):
+                        return any(e.get("event") == "delivery" and e.get("key") == reservation["key"]
+                                   and e.get("merge_sha") == (merged_pr.get("mergeCommit") or {}).get("oid")
+                                   and all(e.get(k) == reservation[k] for k in ("issue", "pr", "head_sha", "contract_digest"))
+                                   for e in book)
+                    if not recorded(deliveries) or not recorded(events) or task.get("status") in {"开发中", "待验证"}:
+                        task["delivery_recovery"] = True
+                    if task.get("delivery_recovery"):
+                        task["stale"] = False
+                        task["recover_delivery"] = {"key": reservation["key"], "issue": task["number"],
+                                                    "head_sha": merged_pr["headRefOid"], "pr": merged_pr["number"],
+                                                    "merge_sha": merged_pr["mergeCommit"]["oid"],
+                                                    "contract_digest": task["contract_digest"]}
+                elif task.pop("delivery_recovery", False):
+                    task["exclusion_reason"] = "找不到对应的自动合并预留，保留人工交付待核对"
             failures = [e for e in history if e.get("event") == "production_requeue"
                         and e.get("merge_sha") == (merged_pr.get("mergeCommit") or {}).get("oid")
                         and (lane == "legacy" or any(failure_matches(prior, e) for prior in deliveries))]
             if failures:
                 task["production_rework"] = failures[-1]["key"]
+                task.pop("recover_delivery", None)
                 task.pop("awaiting_production", None)
                 task.pop("delivery_recovery", None)
                 task["stale"] = not plans or plans[-1].get("at", "") <= failures[-1]["at"]
@@ -543,6 +566,8 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
              "run_id": getattr(client, "run_id", None), "lease_until": deadline.isoformat()}
     if task.get("project_gate_failure_keys") and action in {"review", "delivery"}:
         event["project_gate_failure_keys"] = task["project_gate_failure_keys"]
+    if action == "delivery" and task.get("recover_delivery"):
+        event["recover_delivery"] = task["recover_delivery"]
     if lane != "legacy" and action == "execute" and task.get("open_pr"):
         pr = task["open_pr"]
         event.update(repair_pr=pr["number"], repair_head_sha=pr["headRefOid"],
@@ -591,6 +616,13 @@ def release_task(client: GitHub, policy: dict, state: dict, issue: int, stage: s
                   and e.get("base_sha") == state["main_sha"] and e.get("contract_digest") == task.get("contract_digest")]
     elif stage == "waiting_production":
         proofs = [e for e in history if e.get("event") == "delivery" and e.get("at", "") >= claimed["at"]]
+        if claimed.get("recover_delivery"):
+            identity = claimed["recover_delivery"]
+            def copies(rows):
+                return [{k: v for k, v in e.items() if not k.startswith("_")} for e in rows
+                        if e.get("event") == "delivery" and all(e.get(k) == v for k, v in identity.items())]
+            proofs = copies(history)
+            require(len(proofs) == 1 and proofs == copies(events), "补记交付需要两侧同一回执")
         if not proofs and task.get("open_pr"):
             from app.development_budget import delivery_preview, pending_deliveries
             related = [r for r in delivery_preview(client, task, pending_deliveries(events), events)
@@ -675,12 +707,15 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
     require(policy["mode"] != "pilot" or issue == policy["pilot_issue"], "试点阶段不能写入其他任务")
     task = next((row for row in state["tasks"] if row["number"] == issue), None)
     require(bool(task) and task["state"] == "OPEN", "检查点必须关联开放的正式任务")
+    if policy.get("split_dispatch"):
+        require(not {policy["labels"]["human"], policy["labels"]["paused"]}.intersection(task.get("labels", [])),
+                "已暂停或待决策，保留当前进度")
     kind = payload.get("event")
     if kind == "contract":
         return checkpoint_contract(client, state, task, payload.get("contract"))
     now = datetime.now(timezone.utc)
     claim_event = active_claim(state.get("events", []) if budgeted(policy) else task.get("events", []), issue, now)
-    require(bool(claim_event), "没有当前有效的90分钟任务租约")
+    require(bool(claim_event), "没有当前有效的任务租约")
     require_owner(client, claim_event)
     require(claim_event.get("contract_digest") == task.get("contract_digest") or
             any(e.get("event") == "contract" and e.get("claim_key") == claim_event.get("key")

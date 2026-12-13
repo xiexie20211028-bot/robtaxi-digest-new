@@ -146,11 +146,23 @@ def collect_evidence(client, policy: dict, pr: dict, contract: dict, verifier: s
         if report is not None:
             jobs = pages(client, f"{prefix}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
             health = None
-            if verifier == "source_health_v1":
-                health, _ = artifact_json(client, run, artifacts, "robtaxi-health", "health_report.json")
+            if verifier in {"source_health_v1", "health_check_v1"}:
+                health, health_digest = artifact_json(client, run, artifacts, "robtaxi-health", "health_report.json")
                 if not matches_production(health, run, policy['repository'], report_digest):
                     health = None
-            if verifier in PROFILE_FILES:
+            if verifier == "health_check_v1":
+                check = contract["production"]["assertions"]["check_id"]
+                passed = None
+                if health is not None:
+                    findings = health["findings"]
+                    confirmed = health.get("passed_checks")
+                    if any(f.get("check_id") == check for f in findings):
+                        passed = False
+                    elif isinstance(confirmed, list) and check in confirmed:
+                        passed = True
+                row.update(check_id=check, check_passed=passed, product_file=PROFILE_FILES[verifier],
+                           product_sha256=health_digest)
+            elif verifier in PROFILE_FILES:
                 raw, checksum = artifact_bytes(client, run, artifacts, "robtaxi-base", PROFILE_FILES[verifier])
                 passed = verify_product(verifier, contract, raw, report, jobs) if raw is not None else None
                 row.update(product_file=PROFILE_FILES[verifier], product_sha256=checksum)

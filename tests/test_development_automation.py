@@ -72,7 +72,8 @@ def test_active_policy_uses_verified_pilot_and_budget_limits(policy):
     assert active["automatic_source_verifiers"] is True
     assert active["activation_evidence"]["pilot_delivery"].endswith("/issues/69#issuecomment-6055183341")
     assert set(active["protected_paths"]) == set(policy["protected_paths"]) | {
-        "scripts/migrate_faults.py", "app/health_loop*.py", "app/health_issue.py"}
+        "scripts/migrate_faults.py", "app/health_loop*.py", "app/health_issue.py",
+        "app/self_check.py", "app/health_evidence.py", "app/health_history.py"}
     for key in ("monthly_extra_fen", "paid_channels_enabled", "reserved_decisions",
                 "high_impact_paths", "required_checks", "max_repair_attempts", "production_verifiers"):
         assert active[key] == policy[key]

@@ -67,6 +67,22 @@ def _stable_incident_id(check_id: str, source_id: str, reason_code: str) -> str:
     return f"ri_{digest}"
 
 
+def _incident_reason(value: Any) -> str:
+    """异常原文保留在 evidence，避免把不稳定文本、地址等拼进正式记录键。"""
+    text = str(value or "").strip()
+    if re.fullmatch(r"[a-zA-Z0-9_.-]{0,72}", text):
+        return text
+    if re.search(r"api[_ -]?key|missing secret|缺少密钥", text, re.I):
+        return "missing_api_key"
+    if re.search(r"unauthorized|authentication|permission denied|无权限", text, re.I):
+        return "permission_denied"
+    if re.search(r"rate[_ -]?limit|too many requests|\b429\b|限流", text, re.I):
+        return "rate_limited"
+    if re.search(r"timed?[_ -]?out|超时", text, re.I):
+        return "timeout"
+    return "unclassified_error"
+
+
 def build_incidents(health: dict[str, Any]) -> list[dict[str, Any]]:
     incidents: list[dict[str, Any]] = []
     for finding in health.get("findings", []):
@@ -90,7 +106,7 @@ def build_incidents(health: dict[str, Any]) -> list[dict[str, Any]]:
                 if not source.get("source_id"):
                     raise ValueError("失败来源记录缺少source_id")
                 source_id = str(source.get("source_id", "unknown_source"))
-                reason_code = str(source.get("reason_code", "unknown_error")) or "unknown_error"
+                reason_code = _incident_reason(source.get("reason_code")) or "unknown_error"
                 incidents.append(
                     {
                         "incident_id": _stable_incident_id(check_id, source_id, reason_code),
@@ -104,7 +120,7 @@ def build_incidents(health: dict[str, Any]) -> list[dict[str, Any]]:
                 )
             continue
 
-        reason_code = str(evidence.get("reason_code", evidence.get("reason", "")))
+        reason_code = _incident_reason(evidence.get("reason_code") or evidence.get("reason"))
         source_id = str(evidence.get("source_id", ""))
         incidents.append(
             {

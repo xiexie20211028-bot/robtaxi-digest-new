@@ -10,6 +10,7 @@ from .development_policy import DevelopmentError, digest, periods, production_st
 
 # 字段只接受固定类型和字面值，合同不能指定路径、运行命令或回调函数。
 PROFILES = {
+    "health_check_v1": {"check_id"},
     "page_v1": {"page_contains", "page_tags"},
     "feishu_v1": {"message_contains"},
     "dedup_v1": {"minimum_items"},
@@ -17,6 +18,7 @@ PROFILES = {
     "feature_v1": {"brief_fields"},
 }
 PROFILE_FILES = {
+    "health_check_v1": "health_report.json",
     "page_v1": "site/index.html",
     "feishu_v1": "artifacts/digest/*/daily_digest.txt",
     "dedup_v1": "artifacts/digest/*/daily_digest.json",
@@ -38,7 +40,10 @@ def product_binding(contract: dict, issue: int) -> dict:
             or not isinstance(name, str) or name not in PROFILES
             or not isinstance(checks, dict) or set(checks) != PROFILES[name]):
         return {}
-    if name == "dedup_v1":
+    if name == "health_check_v1":
+        if not isinstance(checks["check_id"], str) or not re.fullmatch("[a-z0-9_.-]+", checks["check_id"]):
+            return {}
+    elif name == "dedup_v1":
         value = checks["minimum_items"]
         if type(value) is not int or value < 2:
             return {}
@@ -54,13 +59,15 @@ def product_binding(contract: dict, issue: int) -> dict:
 
 def fault_target_matches(task: dict, production: dict) -> bool:
     if task.get("lane") != "fault":
-        return True
+        return production.get("verifier") != "health_check_v1"
     incident = (task.get("incident_key") or "").split(":")
     if len(incident) != 3 or not incident[1]:
         return False
     if incident[0] == "source":
         return production.get("kind") == "source" and production.get("source_id") == incident[1]
-    return incident[0] == "check" and production.get("kind") == "task"
+    return (incident[0] == "check" and production.get("kind") == "task"
+            and production.get("verifier") == "health_check_v1"
+            and production.get("assertions") == {"check_id": incident[1]})
 
 
 def current_fault_events(task: dict, events: list[dict]) -> list[dict]:
@@ -87,6 +94,10 @@ def product_receipt_matches(delivery: dict, receipt: dict) -> bool:
                 or type(row.get("attempt")) is not int or row["attempt"] < 1 or not row.get("created_at")
                 or row.get("event") != "schedule" or row.get("contains_merge") is not True or not row.get("commit_sha")):
             return False
+        if name == "health_check_v1" and row.get("artifacts_complete"):
+            if (row.get("check_id") != contract["production"]["assertions"]["check_id"]
+                    or row.get("check_passed") is not row.get("acceptance_passed")):
+                return False
         if row.get("artifacts_complete") and (type(row.get("acceptance_passed")) is not bool
                 or row.get("product_file") != PROFILE_FILES[name]
                 or any(not re.fullmatch("[a-f0-9]{64}", str(row.get(k))) for k in ("report_sha256", "product_sha256"))):

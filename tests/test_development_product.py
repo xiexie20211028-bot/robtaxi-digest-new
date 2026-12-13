@@ -159,7 +159,7 @@ class Server:
                    "created_at": "2026-11-22T01:00:00Z", "status": "completed", "head_sha": "d" * 40}
             return {"workflow_runs": [dict(row, id=45, event="workflow_dispatch"), row]}
         if "/artifacts?" in path:
-            return {"artifacts": [{"name": f"robtaxi-{name}-44-1", "size_in_bytes": 100} for name in ("base", "notify")]}
+            return {"artifacts": [{"name": f"robtaxi-{name}-44-1", "size_in_bytes": 100} for name in ("base", "notify", "health")]}
         if "/jobs?" in path:
             return {"jobs": JOBS}
         assert path.endswith("robtaxi-digest-pages.yml")
@@ -170,6 +170,8 @@ class Server:
         root = Path(args[-1])
         if args[-3] == "robtaxi-notify-44-1":
             (root / "run_report.json").write_text(json.dumps(CASES[self.name][2]))
+        elif args[-3] == "robtaxi-health-44-1":
+            (root / "health_report.json").write_text(json.dumps(self.health))
         else:
             path = root / PROFILE_FILES[self.name].replace("*", "2026-11-22")
             path.parent.mkdir(parents=True)
@@ -373,13 +375,88 @@ def test_wait_for_ci_filters_draft_and_stale_checks_on_regular_delivery(monkeypa
     assert client.history[-1]["stage"] == "waiting_ci"
 
 
+def check_client():
+    client = Server(901, "page_v1")
+    client.lane = "fault"
+    client.row.update(lane="fault", incident_key="check:beijing_window:unknown")
+    client.contract["production"].update(verifier="health_check_v1", assertions={"check_id":"beijing_window"})
+    for event in [client.identity, *client.history]:
+        if "contract_digest" in event:
+            event["contract_digest"] = digest(client.contract)
+    client.health = {"run":{"event_name":"schedule", "commit_sha":"d" * 40, "repository":client.repo,
+                            "github_run_id":"44", "github_run_attempt":"1"},
+                     "source_report":{"available":True, "sha256":hashlib.sha256(
+                         json.dumps(CASES[client.name][2]).encode()).hexdigest()},
+                     "passed_checks":["beijing_window"], "findings":[]}
+    client.deliver()
+    return client
+
+
+@pytest.mark.parametrize("case,expected", [("still_failing","requeue"), ("not_checked","observing"),
+                                             ("bad_identity","observing"), ("wrong_target","no_trusted_verifier")])
+def test_check_needs_positive_proof_for_same_finding(monkeypatch, case, expected):
+    monkeypatch.setattr("app.development_cycle.assert_trusted_checkout", lambda c: MERGE)
+    client = check_client()
+    if case == "still_failing":
+        client.health["findings"] = [{"check_id":"beijing_window", "severity":"critical"}]
+    elif case == "not_checked":
+        client.health["passed_checks"] = []
+    elif case == "bad_identity":
+        client.health["run"]["github_run_attempt"] = "2"
+    else:
+        client.row["incident_key"] = "check:github_build:unknown"
+    assert reconcile_production(client, client.policy, 901, apply=True)["results"][0]["status"] == expected
+    assert client.row["state"] == "OPEN"
+
+
+@pytest.mark.parametrize("interrupted", ["before_receipt", "issue_only", "before_status"])
+def test_recover_merge_after_interruption_no_redevelopment_and_release(monkeypatch, interrupted):
+    from types import SimpleNamespace
+    from app import development_cycle as cycle
+    from scripts.development_delivery import recover_merged
+
+    monkeypatch.setattr(cycle, "assert_trusted_checkout", lambda c: MERGE)
+    c = Server(901, "page_v1")
+    now = datetime.now(timezone.utc)
+    c.run_started = {"event": "run_started", "key": "run:mock-run", "run_id": c.run_id,
+                     "at": now.isoformat(), "deadline": (now + timedelta(minutes=18)).isoformat()}
+    c.budget = SimpleNamespace(remaining=lambda: 1000, check=lambda: None,
+                               deadline=now + timedelta(minutes=18))
+    c.control.append(c.run_started)
+    c.row.update(status="待验证", title="海外新闻")
+    c.pr["head"]["ref"] = "codex/development-901"
+    c.tasks = lambda: [deepcopy(c.row)]
+    c.pulls = lambda: []
+    c.main_sha = lambda: MERGE
+    c.changed_since = lambda *a: ["app/render.py"]
+    c.merged_pulls = lambda: [{"number":900, "body":c.pr["body"], "mergedAt":c.pr["merged_at"],
+                               "mergeCommit":{"oid":MERGE}, "headRefOid":HEAD}]
+    c.control.append({"event":"reserve", "kind":"merge", **c.identity, "base_sha":BASE, "impact_keys":["output:digest"]})
+    entry = {"event":"delivery", **c.identity, "merge_sha":MERGE, "at":c.pr["merged_at"],
+             "day":"2026-11-21", "production":c.contract["production"], "impact_keys":["output:digest"], "supersedes":[]}
+    if interrupted != "before_receipt":
+        c.history.append(entry)
+    if interrupted == "before_status":
+        c.control.append(entry)
+    state = cycle.snapshot(c, c.policy)
+    assert state["next_action"] == {"kind":"delivery", "issue":901}
+    cycle.claim(c, c.policy, state, issue=901)
+    c.row["labels"].append("automation:paused")
+    with pytest.raises(DevelopmentError, match="暂停"):
+        recover_merged(c, c.policy, c.pr, MERGE)
+    c.row["labels"] = []
+    recover_merged(c, c.policy, c.pr, MERGE)
+    assert c.row["status"] == "观察中"
+    for book in (c.history, c.control):
+        assert [e for e in book if e.get("event") == "delivery"] == [entry]
+    released = cycle.release_task(c, c.policy, state, 901, "waiting_production")
+    assert released["evidence_key"] == entry["key"]
+
+
 @pytest.mark.parametrize("delayed_record", [False, True])
 def test_reopened_fault_cannot_use_old_merge_or_receipt(monkeypatch, delayed_record):
     monkeypatch.setattr("app.development_cycle.assert_trusted_checkout", lambda c: MERGE)
-    client = Server(901, "page_v1")
-    client.lane = "fault"
-    client.row.update(lane="fault", incident_key="check:page:failed")
-    client.deliver()
+    client = check_client()
     assert reconcile_production(client, client.policy, 901, apply=True)["results"][0]["status"] == "complete"
     client.row.update(state="OPEN", status="观察中", reopened_at="2026-11-24T08:00:00Z")
     for e in client.history:

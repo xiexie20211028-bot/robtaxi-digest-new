@@ -192,3 +192,53 @@ def test_two_failures_pause_until_evidence_changes():
     assert cycle.snapshot(b, b.policy)["next_action"] is None
     b.row["body"] += "\n复现输入已补全"
     assert cycle.snapshot(b, b.policy)["next_action"]["kind"] == "plan"
+
+
+def test_health_without_notify_uses_matching_base_only(monkeypatch):
+    b = Board(250)
+    run = {"id":7, "head_sha":"a" * 40, "run_attempt":2, "_artifacts":[]}
+    report = {"run":{"event_name":"schedule", "github_run_id":"7", "github_run_attempt":"2",
+                     "commit_sha":run["head_sha"], "repository":b.repo},
+              "source_report":{"available":True, "sha256":"original"}, "findings":[]}
+    rows = {"robtaxi-base":({"stage_status":{}}, "original"), "robtaxi-health":(report,"health")}
+    monkeypatch.setattr(health, "artifact_json", lambda c, r, a, name, f: rows.get(name,(None,None)))
+    assert health.source_inputs(b, run)[0] == report
+    report["source_report"]["sha256"] = "different"
+    with pytest.raises(DevelopmentError):
+        health.source_inputs(b, run)
+
+
+@pytest.mark.parametrize("label", ["automation:human", "automation:paused"])
+def test_manual_hold_added_during_execution_survives_checkpoint(label):
+    policy = cycle.load_policy()
+    client = cycle.GitHub(policy)
+    client.lane = "product"
+    state = {"tasks":[{**new_task(902), "labels":[label]}]}
+    client.api = lambda _: {"labels":[{"name":label}]}
+    client.gh = lambda *a: pytest.fail("人工保留期间不得修改标签")
+    with pytest.raises(DevelopmentError, match="暂停"):
+        cycle.checkpoint(client, policy, state, 902, {"event":"contract"})
+    with pytest.raises(DevelopmentError, match="暂停"):
+        client.label(902, "ready")
+
+
+def test_interrupted_merge_requires_new_lease_clean_open_original_pr_then_only_once():
+    from scripts.development_delivery import merge_attempt_key
+    client = Board(250)
+    result = {"issue":250, "contract_digest":"contract"}
+    key = merge_attempt_key(client, [], 300, "head", "base", result)
+    old = {**result, "event":"merge_attempt", "key":key, "pr":300, "base_sha":"base", "head_sha":"head",
+           "lane":"product", "run_id":"older"}
+    history = [old, {"event":"run_expired", "run_id":"older"}]
+    live = {"state":"open", "head":{"sha":"head"}, "base":{"sha":"base"}, "mergeable":True,
+            "auto_merge":None, "draft":False, "mergeable_state":"clean", "merged":False,
+            "body":"Primary task: Refs #250"}
+    client.api = lambda _: live
+    for invalid in (history[:1], history+[old], [dict(old, run_id=client.run_id), history[1]]):
+        with pytest.raises(DevelopmentError):
+            merge_attempt_key(client, invalid, 300, "head", "base", result)
+    assert merge_attempt_key(client, history, 300, "head", "base", result) == key+":resume"
+    for field, value in (("merged",True), ("auto_merge",{}), ("mergeable",None), ("state","closed")):
+        client.api = lambda _: {**live, field:value}
+        with pytest.raises(DevelopmentError):
+            merge_attempt_key(client, history, 300, "head", "base", result)

@@ -416,9 +416,11 @@ class GitHub:
 
     def label(self, issue: int, state: str) -> None:
         label = self.policy["labels"][state]
-        self.gh("label", "create", label, "--repo", self.repo, "--color", "BFD4F2", "--description", "无人值守研发交接阶段", "--force")
-        managed = set(self.policy["labels"].values()) - {self.policy["labels"]["paused"]}
+        held = {self.policy["labels"]["paused"], self.policy["labels"]["human"]}
+        managed = set(self.policy["labels"].values()) - held
         current = {v["name"] for v in self.api(f"repos/{self.repo}/issues/{issue}")["labels"]}
+        require(not current.intersection(held - {label}), "人工保留或暂停状态已变化，不再切换阶段")
+        self.gh("label", "create", label, "--repo", self.repo, "--color", "BFD4F2", "--description", "无人值守研发交接阶段", "--force")
         args = ["issue", "edit", str(issue), "--repo", self.repo, "--add-label", label]
         for old in sorted((current & managed) - {label}):
             args += ["--remove-label", old]

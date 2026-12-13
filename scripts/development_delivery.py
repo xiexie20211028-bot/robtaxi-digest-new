@@ -30,7 +30,7 @@ def _append_once(client: GitHub, event: dict, events: list[dict], issue: int | N
 def record_delivery(client: GitHub, policy: dict, merged: dict, issue: int, production: dict,
                     contract_digest: str, key: str, control_events: list[dict], issue_events: list[dict]) -> dict:
     receipt = {"event": "delivery", "issue": issue, "pr": merged["number"], "key": key,
-               "day": periods(datetime.now(timezone.utc))[0], "head_sha": merged["head"]["sha"],
+               "day": periods(timestamp(merged["merged_at"]))[0], "head_sha": merged["head"]["sha"],
                "merge_sha": merged["merge_commit_sha"], "at": merged["merged_at"],
                "production": production, "contract_digest": contract_digest}
     if budgeted(policy):
@@ -44,6 +44,11 @@ def record_delivery(client: GitHub, policy: dict, merged: dict, issue: int, prod
             existing = next((e for e in [*issue_events, *control_events]
                              if e.get("event") == "delivery" and e.get("key") == key), {})
             receipt["supersedes"] = existing.get("supersedes", [])
+    for existing in [*issue_events, *control_events]:
+        if existing.get("event") == "delivery" and existing.get("key") == key:
+            saved = {k: v for k, v in existing.items() if not k.startswith("_")}
+            require({**receipt, "day": saved.get("day")} == saved, "合并登记与现有回执不一致，停止补账")
+            receipt = saved
     _append_once(client, receipt, issue_events, issue)
     _append_once(client, receipt, control_events)
     if production["kind"] == "none":
@@ -86,12 +91,21 @@ def recover_merged(client: GitHub, policy: dict, pr: dict, current_main: str) ->
     if getattr(client, "lane", "legacy") in {"product", "fault"}:
         task = client.task(issue)
         require(task.get("lane") == client.lane, "禁止跨流程恢复交付")
+        require(not task.get("blockers") and not {policy["labels"]["human"], policy["labels"]["paused"]}.intersection(
+                task.get("labels", [])), "恢复期间任务已暂停、待决策或有新依赖")
         require(not task.get("reopened_at") or timestamp(pr["merged_at"]) >= timestamp(task["reopened_at"]),
                 "复发前的旧交付不能用作本轮修复")
     pending = next((event for event in reversed(control_events)
                     if event.get("event") == "reserve" and event.get("kind") == "merge"
-                    and event.get("pr") == pr["number"] and event.get("head_sha") == pr["head"]["sha"]), None)
+                    and event.get("pr") == pr["number"] and event.get("head_sha") == pr["head"]["sha"]
+                    and (not task or event.get("issue") == issue and event.get("contract_digest") == claim_event.get("contract_digest"))), None)
     require(bool(pending), "没有可信合并预留，不能把手工合并登记为自动交付")
+    if task:
+        expected = {"issue": issue, "pr": pr["number"], "head_sha": pr["head"]["sha"],
+                    "key": pending["key"], "merge_sha": pr["merge_commit_sha"],
+                    "contract_digest": pending["contract_digest"]}
+        require(claim_event.get("action") == "delivery" and claim_event.get("recover_delivery") == expected,
+                "恢复领取和实际合并身份不符")
     issue_events = current_fault_events(task, client.events(issue))
     contracts = [event for event in issue_events if event.get("event") == "contract"
                  and event.get("producer") in {"codex-exec", "codex-scheduled"}
@@ -234,6 +248,32 @@ def wait_for_ci(client: GitHub, policy: dict, pr: dict, issue: int, lease: dict,
         time.sleep(min(30, policy.get("ci_poll_seconds", 30), remaining))
 
 
+def merge_attempt_key(client, events, number, head, base, result):
+    """只允许在后续正式运行重核门禁后接续一次，不能盲重发未确认的合并。"""
+    key = f"merge-attempt:{number}:{head}"
+    attempts = [e for e in events if e.get("event") == "merge_attempt" and e.get("pr") == number
+                and e.get("head_sha") == head]
+    if not attempts:
+        return key
+    previous = attempts[0]
+    require(len(attempts) == 1 and previous.get("key") == key and previous.get("run_id")
+            and previous["run_id"] != getattr(client, "run_id", None)
+            and getattr(client, "lane", None) in {"fault", "product"}
+            and previous.get("lane") == client.lane and previous.get("base_sha") == base
+            and previous.get("issue") == result["issue"]
+            and previous.get("contract_digest") == result["contract_digest"]
+            and any(e.get("run_id") == previous["run_id"] and e.get("event") in {"run_finished", "run_expired"}
+                    for e in events), "已有合并尝试且缺少接续依据，禁止重复合并")
+    live = client.api(f"repos/{client.repo}/pulls/{number}")
+    require(live.get("state") == "open" and live.get("merged") is False and live.get("draft") is False
+            and live.get("mergeable") is True and live.get("mergeable_state") == "clean"
+            and "auto_merge" in live and live["auto_merge"] is None
+            and live["head"]["sha"] == head and live["base"]["sha"] == base
+            and primary_task_reference_from_pr_body(live["body"])[0] == result["issue"],
+            "合并结果或当前版本未确认，禁止重复合并")
+    return key + ":resume"
+
+
 def merge(client: GitHub, policy: dict, number: int) -> dict:
     require(policy["mode"] in {"pilot", "active"}, "模拟阶段禁止自动合并")
     base = assert_trusted_checkout(client)
@@ -318,6 +358,7 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
         require_independent(impact, events, result["issue"])
         supersedes = superseded_deliveries(events, result["issue"], result["production"])
     key = f"merge:{day}:{number}:{head}"
+    attempt_key = merge_attempt_key(client, events, number, head, base, result)
     pending = next((event for event in events if event.get("event") == "reserve" and event.get("key") == key), None)
     if pending is None:
         client.append({**reserve(events, policy, now, "merge", key), "issue": result["issue"], "pr": number,
@@ -329,9 +370,9 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
         if budgeted(policy):
             require(pending.get("supersedes_tokens", []) == supersedes, "预留的续修目标已变化，停止合并")
             require(pending.get("impact_keys") == impact, "已有预留与实际交付影响不一致，停止合并")
-    attempted = [e for e in events if e.get("event") == "merge_attempt" and e.get("pr") == number and e.get("head_sha") == head]
-    require(not attempted, "该提交已有合并尝试但结果未确认；禁止重复合并，需对账")
-    client.append({"event": "merge_attempt", "key": f"merge-attempt:{number}:{head}", "pr": number,
+    client.append({"event": "merge_attempt", "key": attempt_key, "pr": number,
+                   "issue": result["issue"], "base_sha": base, "contract_digest": result["contract_digest"],
+                   "run_id": getattr(client, "run_id", None), "lane": getattr(client, "lane", "legacy"),
                    "head_sha": head, "at": now.isoformat()})
     delivery_lease(client, client.events(), result["issue"])
     try:

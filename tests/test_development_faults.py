@@ -161,6 +161,24 @@ def report(check, reason=""):
             "findings": [{"check_id": check, "severity": "critical", "evidence": {"reason_code": reason}}]}
 
 
+@pytest.mark.parametrize("value,category", [("DEEPSEEK_API_KEY is empty","missing_api_key"),
+                                              ("HTTP 429: Too Many Requests","rate_limited"),
+                                              ("request timed out","timeout")])
+def test_free_text_never_breaks_another_health_incident(value, category):
+    from app.health_issue import build_incidents
+    from app.health_loop import evaluate_health_loop
+    health = report("editorial_digest_fallback")
+    health["findings"][0]["evidence"] = {"reason":value}
+    health["findings"].extend(report("beijing_window")["findings"])
+    incident, other = build_incidents(health)
+    assert incident["reason_code"] == category and incident["evidence"]["reason"] == value
+    assert other["check_id"] == "beijing_window"
+    actions = evaluate_health_loop(health)["actions"]
+    assert any(row["incident_key"] == "check:beijing_window:unknown" for row in actions)
+    assert any(row["reason_code"] == category and row["action"] in {"needs_approval","no_code_change"}
+               for row in actions)
+
+
 def test_non_source_critical_check_enters_queue_and_recovers_unregistered_creation(tmp_path):
     client = Repo()
     key = "check:beijing_window:unknown"
