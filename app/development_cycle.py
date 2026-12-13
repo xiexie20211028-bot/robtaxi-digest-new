@@ -572,6 +572,8 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
         pr = task["open_pr"]
         event.update(repair_pr=pr["number"], repair_head_sha=pr["headRefOid"],
                      repair_base_sha=state["main_sha"], repair_branch=pr["headRefName"])
+        if task.get("refresh_required") is True:
+            event["refresh_required"] = True
     set_status(client, requested, "待验证" if action in {"review", "delivery"} else "开发中")
     client.append(event)
     client.append(event, requested)

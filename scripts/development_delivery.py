@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -143,16 +144,28 @@ def prepare_repair(client: GitHub, policy: dict, number: int) -> dict:
             and lease.get("repair_base_sha") == base and lease.get("repair_branch", "").startswith(policy["branch_prefix"])
             and lease.get("repair_head_sha"), "不是本次领取的原 PR 或代码基线已经变化")
 
+    pr_base = pr["base"]["sha"]
+
     def check_identity(current):
         require(current["number"] == number and current["node_id"] == pr["node_id"]
                 and current["state"] == "open" and current.get("merged") is False
                 and current["head"]["repo"]["full_name"] == policy["repository"]
                 and current["head"]["ref"] == lease["repair_branch"] and current["head"]["sha"] == lease["repair_head_sha"]
-                and current["base"]["ref"] == "main" and current["base"]["sha"] == base
+                and current["base"]["ref"] == "main" and current["base"]["sha"] == pr_base
                 and primary_task_reference_from_pr_body(current["body"])[0] == issue,
                 "原 PR、主任务、分支或提交已经变化，停止退修")
 
     check_identity(pr)
+    if pr_base != base:
+        # 只为本次同步退回原草稿。旧版本必须是这两份代码的共同基线，交付仍只认最新 main。
+        head = lease["repair_head_sha"]
+        require(lease.get("refresh_required") is True and re.fullmatch(r"[0-9a-f]{40}", pr_base or "")
+                and re.fullmatch(r"[0-9a-f]{40}", head), "未认领版本同步或版本无效，停止退修")
+        comparison = client.api(f"repos/{policy['repository']}/compare/{head}...{base}")
+        require(comparison.get("status") == "diverged" and comparison.get("ahead_by", 0) > 0
+                and comparison.get("behind_by", 0) > 0 and comparison.get("base_commit", {}).get("sha") == head
+                and comparison.get("merge_base_commit", {}).get("sha") == pr_base,
+                "原 PR 基准不是当前提交与主分支的共同基线，停止退修")
     task = client.task(issue)
     require(task["number"] == issue and task.get("lane") == client.lane and task["state"] == "OPEN"
             and task["status"] == "开发中" and task.get("assignees") and not task.get("blockers")
@@ -166,6 +179,7 @@ def prepare_repair(client: GitHub, policy: dict, number: int) -> dict:
     require(delivery_lease(client, client.events(), issue)["key"] == lease["key"], "退修租约已变化")
     current = client.api(endpoint)
     check_identity(current)
+    require(assert_trusted_checkout(client) == base, "退修期间主分支已变化")
     if not current["draft"]:
         mutation = "mutation($pr:ID!){convertPullRequestToDraft(input:{pullRequestId:$pr}){pullRequest{id isDraft}}}"
         try:
@@ -175,6 +189,7 @@ def prepare_repair(client: GitHub, policy: dict, number: int) -> dict:
             pass
         current = client.api(endpoint)
         check_identity(current)
+        require(assert_trusted_checkout(client) == base, "退修期间主分支已变化")
     require(current["draft"] is True, "尚未确认原 PR 转为草稿，禁止推送退修提交")
     return {"action": "prepare-repair", "issue": issue, "pr": number, "draft": True, "claim_key": lease["key"],
             "head_sha": lease["repair_head_sha"], "base_sha": base, "branch": lease["repair_branch"]}
