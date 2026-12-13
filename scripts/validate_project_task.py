@@ -159,6 +159,7 @@ query($owner: String!, $number: Int!, $after: String) {
       items(first: __PROJECT_PAGE_SIZE__, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          id isArchived
           fieldValues(first: 30) {
             nodes {
               ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } }
@@ -168,7 +169,7 @@ query($owner: String!, $number: Int!, $after: String) {
           }
           content {
             ... on Issue {
-              number url title body state
+              number url title body state author { login } createdAt
               repository { nameWithOwner }
               assignees(first: 10) { totalCount }
               labels(first: 100) { nodes { name } }
@@ -183,8 +184,8 @@ query($owner: String!, $number: Int!, $after: String) {
 """.replace("__PROJECT_PAGE_SIZE__", str(PROJECT_PAGE_SIZE))
 
 
-def request_graphql(token: str, variables: dict[str, Any]) -> dict[str, Any]:
-    body = json.dumps({"query": _graphql_query(), "variables": variables}).encode("utf-8")
+def request_graphql(token: str, variables: dict[str, Any], *, query: str | None = None) -> dict[str, Any]:
+    body = json.dumps({"query": query or _graphql_query(), "variables": variables}).encode("utf-8")
     request = Request(
         GRAPHQL_URL,
         data=body,
@@ -272,7 +273,7 @@ def fetch_issue_item(config: dict[str, Any], issue_number: int, token: str) -> d
             # 对非 Issue 类型的 GraphQL 节点无 number；异常值不能流入异常堆栈。
             if isinstance(content, dict) and "number" in content and type(content["number"]) is not int:
                 raise ProjectReadError("invalid_response")
-            if isinstance(content, dict) and content.get("number") == issue_number:
+            if isinstance(content, dict) and content.get("number") == issue_number and not item.get("isArchived"):
                 return item
         page = items.get("pageInfo")
         if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
@@ -346,6 +347,8 @@ def validate_item(
     }
     if issue_labels.intersection(set(config.get("health_issue_labels", []))):
         raise GovernanceError("自动 Health Issue 不能直接作为工程 PR 的主任务")
+    if item.get("incident_key") and issue_labels.intersection({"automation:paused", "automation:human"}):
+        raise GovernanceError("修复任务已暂停或待人工处理")
     blockers = (content.get("blockedBy") or {}).get("nodes", [])
     if any(isinstance(blocker, dict) and str(blocker.get("state", "")).upper() == "OPEN" for blocker in blockers):
         raise GovernanceError("主任务存在开放的 Blocked by 依赖")
@@ -404,6 +407,32 @@ def event_pr_context(path: Path) -> tuple[int, bool, set[str]]:
         raise GovernanceError("无法从 GitHub event 读取 PR 主任务") from exc
 
 
+def task_item(config: dict, number: int) -> dict:
+    """先用仓库权限识别故障单。普通任务继续使用专用总盘凭据。"""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app import development_faults as faults
+    from app.development_policy import DevelopmentError
+    from app.development_runtime import GitHub
+    client = GitHub(load_config(ROOT / ".github/robtaxi-autonomy.json"))
+    if client.repo != config.get("repository"):
+        raise GovernanceError("治理仓库与执行仓库不一致")
+    owner, name = client.repo.split("/")
+    token = _clean_token(os.environ.get("GH_TOKEN")) or resolve_project_token()
+    payload = request_graphql(token, {"owner": owner, "name": name, "number": number},
+                              query=faults.REPOSITORY_ISSUE)
+    try:
+        issue = faults.verified_issue(client, number, payload)
+        if faults.REPAIR_LABEL in faults.labels(issue):
+            return faults.fault_item(client, issue)
+    except DevelopmentError as exc:
+        raise GovernanceError(str(exc)) from exc
+    token = resolve_project_token()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        os.environ["GH_TOKEN"] = token
+    return fetch_issue_item(config, number, token)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="只读校验 Robotaxi Digest 研发任务轻量治理规则")
     parser.add_argument("--issue", default="", help="Issue 编号或 URL；PR 阶段可从 --event 推导")
@@ -425,8 +454,7 @@ def main() -> int:
             issue_number = event_number
         if not issue_number:
             raise GovernanceError("必须提供 --issue，或为 PR 阶段提供 --event")
-        token = resolve_project_token()
-        item = fetch_issue_item(config, issue_number, token)
+        item = task_item(config, issue_number)
         if args.phase == "pr" and args.event and not is_draft:
             event = json.loads(Path(args.event).read_text())
             pr = event.get("pull_request", {})
@@ -457,6 +485,9 @@ def main() -> int:
     except GovernanceError as exc:
         print(f"[project-task-gate] FAIL: {exc}", file=sys.stderr)
         return 1
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"fault={'true' if item.get('incident_key') else 'false'}\n")
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

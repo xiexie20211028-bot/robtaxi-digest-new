@@ -67,6 +67,22 @@ def _stable_incident_id(check_id: str, source_id: str, reason_code: str) -> str:
     return f"ri_{digest}"
 
 
+def _incident_reason(value: Any) -> str:
+    """异常原文保留在 evidence，避免把不稳定文本、地址等拼进正式记录键。"""
+    text = str(value or "").strip()
+    if re.fullmatch(r"[a-zA-Z0-9_.-]{0,72}", text):
+        return text
+    if re.search(r"api[_ -]?key|missing secret|缺少密钥", text, re.I):
+        return "missing_api_key"
+    if re.search(r"unauthorized|authentication|permission denied|无权限", text, re.I):
+        return "permission_denied"
+    if re.search(r"rate[_ -]?limit|too many requests|\b429\b|限流", text, re.I):
+        return "rate_limited"
+    if re.search(r"timed?[_ -]?out|超时", text, re.I):
+        return "timeout"
+    return "unclassified_error"
+
+
 def build_incidents(health: dict[str, Any]) -> list[dict[str, Any]]:
     incidents: list[dict[str, Any]] = []
     for finding in health.get("findings", []):
@@ -90,7 +106,7 @@ def build_incidents(health: dict[str, Any]) -> list[dict[str, Any]]:
                 if not source.get("source_id"):
                     raise ValueError("失败来源记录缺少source_id")
                 source_id = str(source.get("source_id", "unknown_source"))
-                reason_code = str(source.get("reason_code", "unknown_error")) or "unknown_error"
+                reason_code = _incident_reason(source.get("reason_code")) or "unknown_error"
                 incidents.append(
                     {
                         "incident_id": _stable_incident_id(check_id, source_id, reason_code),
@@ -104,7 +120,7 @@ def build_incidents(health: dict[str, Any]) -> list[dict[str, Any]]:
                 )
             continue
 
-        reason_code = str(evidence.get("reason_code", evidence.get("reason", "")))
+        reason_code = _incident_reason(evidence.get("reason_code") or evidence.get("reason"))
         source_id = str(evidence.get("source_id", ""))
         incidents.append(
             {
@@ -478,6 +494,9 @@ def sync_health_issue(
     active_ids = {str(incident["incident_id"]) for incident in incidents}
     issue_urls: list[str] = []
     issue_numbers: list[int] = []
+    changed: list[dict[str, Any]] = []
+    changed_urls: list[str] = []
+    severity_rank = {"warning": 1, "error": 2, "critical": 3}
     superseded: dict[int, int] = {}
 
     for incident in incidents:
@@ -504,6 +523,15 @@ def sync_health_issue(
             occurrence_count=occurrence_count,
         )
         severity = str(incident.get("severity", health.get("overall_status", "warning")))
+        # 原单更新前判断，首次发现、恢复后复发和升级各提醒一次。
+        previous_labels = {(label if isinstance(label, str) else label.get("name"))
+                           for label in (existing or {}).get("labels", [])}
+        previous_rank = max((rank for name, rank in severity_rank.items()
+                             if f"health-{name}" in previous_labels), default=0)
+        if not previous_rank and (match := re.search(r"(?m)^- 状态：`(warning|error|critical)`", existing_body)):
+            previous_rank = severity_rank[match[1]]
+        alert = (existing is None or existing.get("state") == "closed"
+                 or severity_rank.get(severity, 0) > previous_rank)
         labels = ["robtaxi-health", f"health-{severity}", "proposal-pending"]
         title = _incident_title(incident, date_text)
         if existing is None:
@@ -530,6 +558,11 @@ def sync_health_issue(
             issue_numbers.append(issue_number)
         if issue_url:
             issue_urls.append(issue_url)
+        if alert:
+            subject = incident.get("source_id") or incident.get("check_id")
+            changed.append({"severity": severity, "summary": f"{subject} · {incident.get('summary', '')}"})
+            if issue_url:
+                changed_urls.append(issue_url)
 
     if _can_reconcile_incidents(health):
         for issue in issues:
@@ -554,7 +587,12 @@ def sync_health_issue(
 
     refreshed = client.list_health_issues()
     stale = stale_pending_issues(refreshed)
-    alert_text = build_alert_text(health, issue_urls, stale)
+    # 旧的待诊断标签仅供核对。持续阻塞由研发日报按正式进度追踪。
+    alert_text = ""
+    if changed:
+        highest = max(changed, key=lambda item: severity_rank.get(item["severity"], 0))
+        alert_text = build_alert_text({**health, "overall_status": highest["severity"], "findings": changed},
+                                      changed_urls, [])
     return {
         "issue_url": issue_urls[0] if issue_urls else "",
         "issue_number": issue_numbers[0] if issue_numbers else 0,

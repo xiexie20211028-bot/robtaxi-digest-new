@@ -13,6 +13,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .development_digest import LANES, daily_requests
 from .development_policy import DevelopmentError, digest, require, timestamp
 from .editorial_digest import digest_title
 from .finalize_notify import aggregate_notify_status
@@ -118,6 +119,20 @@ def send_channel(channel: str, text: str, key: str) -> None:
         raise DeliveryFailure("unknown", "unknown") from None
 
 
+def heartbeat_message(event: dict) -> str:
+    if event.get("scope") != "split_schedule":
+        return ("研发巡检已恢复；研发任务与生产验收结果另行报告。" if event.get("status") == "healthy"
+                else "研发巡检超过36小时未成功；请检查本机网络和Codex运行状态。")
+    lines = []
+    if event["stale_lanes"]:
+        names = "、".join(LANES[k] for k in event["stale_lanes"])
+        lines.append(f"{names}超过 {event['hours']} 小时没有正常结束的定时记录。请检查本机网络与 Codex 运行状态。")
+    if event["recovered_lanes"]:
+        names = "、".join(LANES[k] for k in event["recovered_lanes"])
+        lines.append(f"{names}定时运行已恢复。故障恢复和业务验收结果以研发日报为准。")
+    return "\n".join(lines)
+
+
 def requested_notifications(events: list[dict]) -> list[dict]:
     requests = {}
     for event in events:
@@ -130,7 +145,7 @@ def requested_notifications(events: list[dict]) -> list[dict]:
             requests[event["key"]] = event
         elif event.get("event") == "heartbeat_status":
             # 从既有正式状态恢复通知，写状态后崩溃也不会永久漏发。
-            message = "研发巡检已恢复；研发任务与生产验收结果另行报告。" if event.get("status") == "healthy" else "研发巡检超过36小时未成功；请检查本机网络和Codex运行状态。"
+            message = heartbeat_message(event)
             item = notification(f"heartbeat:{event.get('at')}:{event.get('status')}", message, at=event.get("at"))
             requests[item["key"]] = item
     # 历史心跳只补最新一次，避免上线时补发过时的离线/恢复消息。
@@ -142,7 +157,9 @@ def drain(client, *, sender=send_channel, sleep=time.sleep, monotonic=time.monot
     deadline = monotonic() + budget_seconds
     events = client.events()
     results = []
-    for request in requested_notifications(events):
+    # 云端仅可写回执。若晚班未运行，从正式回执复原日报，仍按同一日期键去重。
+    recovered = list(daily_requests(events, notification, datetime.now(timezone.utc)))
+    for request in requested_notifications([*events, *recovered]):
         statuses = {}
         for channel in CHANNELS:
             history = [e for e in events if e.get("event") == "notification_receipt"

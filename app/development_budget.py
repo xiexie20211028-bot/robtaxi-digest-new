@@ -33,14 +33,14 @@ def require_health_independent(impact: list[str], events: list[dict]) -> None:
             "实际交付影响到记录阻塞的来源或共享链路，等待相关证据修复")
 
 
-def verifier_for_task(policy: dict, issue: int, events: list[dict]) -> dict:
-    """自动来源绑定必须能回溯正式健康队列；不能只相信合同声明。"""
+def verifier_for_task(policy: dict, issue: int, events: list[dict], contract: dict | None = None) -> dict:
+    """固定任务和正式来源绑定优先，普通需求只能使用主分支内置的验收方法。"""
     explicit = policy.get("production_verifiers", {}).get(str(issue))
     if explicit:
         return explicit
-    if not budgeted(policy) or policy.get("automatic_source_verifiers") is not True:
+    if not budgeted(policy):
         return {}
-    for event in reversed(events):
+    for event in reversed(events) if policy.get("automatic_source_verifiers") is True else ():
         binding = event.get("binding", {})
         if event.get("event") != "source_verifier_bound" or binding.get("issue") != issue:
             continue
@@ -54,6 +54,9 @@ def verifier_for_task(policy: dict, issue: int, events: list[dict]) -> dict:
                      and queue_entry_verified(queue, r) for r in queue.get("entries", []))
         if linked and str(queue.get("production_run_id")) == str(event.get("production_run_id")):
             return {k: binding[k] for k in ("name", "kind", "source_id", "required_runs")}
+    if contract and policy.get("split_dispatch") is True and issue not in FETCH_COUNT_SOURCES:
+        from .development_product import product_binding
+        return product_binding(contract, issue)
     return {}
 
 
@@ -88,8 +91,29 @@ def remaining_seconds(events: list[dict], policy: dict, now: datetime, *, active
     return max(0.0, policy.get("daily_runtime_seconds", 5400) - daily_seconds(events, now, active_run_id=active_run_id))
 
 
-def scheduled_start_delay(now: datetime) -> float:
+SLOTS = {"fault": ((9, 30, 25), (21, 30, 25)), "product": ((11, 0, 40),)}
+
+
+def scheduled_window(now: datetime, lane: str) -> tuple[str, float]:
+    """固定场次截止，晚到或同场补跑只能使用剩余时间。"""
     local = now.astimezone(BEIJING)
+    for hour, minute, minutes in SLOTS[lane]:
+        start = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        end = start + timedelta(minutes=minutes)
+        if start <= local < end:
+            return start.strftime("%H:%M"), (end - local).total_seconds()
+    return "", 0.0
+
+
+def scheduled_start_delay(now: datetime, lane: str | None = None) -> float:
+    local = now.astimezone(BEIJING)
+    if lane:
+        for hour, minute, _ in SLOTS[lane]:
+            opening = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            delay = (opening - local).total_seconds()
+            if 0 < delay <= 120:
+                return delay
+        return 0.0
     opening = local.replace(hour=10, minute=30, second=0, microsecond=0)
     return max(0.0, (opening - local).total_seconds())
 
@@ -110,12 +134,17 @@ def one_off_test_seconds(now: datetime, events: list[dict]) -> float:
     return (end - now).total_seconds()
 
 
-def impact_from_diff(paths: list[str], *, before: dict | None = None, after: dict | None = None) -> list[str]:
+def impact_from_diff(paths: list[str], *, before: dict | None = None, after: dict | None = None,
+                     split_outputs: bool = False) -> list[str]:
     """只有检查过实际source差异才可判定两个来源交付独立。"""
     require(bool(paths), "交付缺少实际改动")
     operational = [p for p in paths if not p.startswith(("tests/", "docs/")) and not p.endswith(".md")]
     if not operational:
         return []
+    # 展示和通知共用选稿及发布结果，彼此有冲突，但不修改采集来源。
+    # 历史登记沿用原来的影响范围，避免重新解释既有验收记录。
+    if split_outputs and set(operational) <= {"app/render.py", "app/notify_feishu.py", "app/notify_wecom.py"}:
+        return ["output:digest"]
     if operational == ["sources.json"] and before is not None and after is not None:
         common_before = {k: v for k, v in before.items() if k != "sources"}
         common_after = {k: v for k, v in after.items() if k != "sources"}
@@ -197,6 +226,10 @@ def verification_matches(delivery: dict, event: dict) -> bool:
         return False
     if delivery.get("issue") in FETCH_COUNT_SOURCES and fetch_receipt_status(delivery, event) != "complete":
         return False
+    if delivery.get("production", {}).get("assertions") is not None:
+        from .development_product import product_receipt_matches
+        if not product_receipt_matches(delivery, event):
+            return False
     if delivery.get("adoption_key"):
         return (event.get("event") == "historical_production_verified"
                 and event.get("adoption_key") == delivery["adoption_key"])
@@ -207,6 +240,12 @@ def verification_matches(delivery: dict, event: dict) -> bool:
 def failure_matches(prior: dict, event: dict) -> bool:
     if event.get("issue") != prior.get("issue") or event.get("merge_sha") != prior.get("merge_sha"):
         return False
+    if prior.get("production") and prior.get("issue") in FETCH_COUNT_SOURCES and fetch_receipt_status(prior, event) != "requeue":
+        return False
+    if prior.get("production", {}).get("assertions") is not None:
+        from .development_product import product_receipt_matches
+        if not product_receipt_matches(prior, event):
+            return False
     if prior.get("adoption_key"):
         return event.get("event") == "historical_production_requeue" and event.get("adoption_key") == prior["adoption_key"]
     return bool(prior.get("contract_digest") and event.get("event") == "production_requeue"
@@ -265,7 +304,7 @@ def superseded_deliveries(events: list[dict], issue: int, production: dict) -> l
     require(any(failure_matches(prior, event) for event in events), "续修缺少绑定原交付的失败证据")
     previous = prior["production"]
     require(all(previous.get(key) == production.get(key) for key in
-                ("kind", "source_id", "mode", "verifier", "verifier_version"))
+                ("kind", "source_id", "mode", "verifier", "verifier_version", "assertions"))
             and production.get("required_runs", 2) >= previous.get("required_runs", 2),
             "续修不得更换原验收绑定或减少观察次数")
     return [head]
@@ -303,7 +342,8 @@ def delivery_preview(client, task: dict, pending: list[dict], events: list[dict]
                     require(blob.get("encoding") == "base64", "来源快照不可核验")
                     revisions.append(json.loads(base64.b64decode(blob["content"])))
                 before, after = revisions
-            impact = impact_from_diff(paths, before=before, after=after)
+            impact = impact_from_diff(paths, before=before, after=after,
+                                      split_outputs=getattr(client, "lane", None) in {"fault", "product"})
             basis = f"PR #{pr['number']} 实际差异 {head}"
     else:
         production = (task.get("contract") or {}).get("production", {})

@@ -164,6 +164,8 @@ def test_healthy_empty_day_and_optional_search_key(tmp_path: Path) -> None:
     assert health["overall_status"] == "healthy"
     assert health["codex_required"] is False
     assert health["metrics"]["optional_search_api_missing_count"] == 1
+    assert "beijing_window" in health["passed_checks"]
+    assert "github_build" in health["passed_checks"]
     assert repair is None
 
 
@@ -262,6 +264,7 @@ def test_count_mismatch_is_error(tmp_path: Path) -> None:
     health, _repair = _build(tmp_path)
     assert health["overall_status"] == "error"
     assert any(item["check_id"] == "artifact_raw_items_count" for item in health["findings"])
+    assert "artifact_raw_items_count" not in health["passed_checks"]
 
 
 def test_missing_report_is_critical(tmp_path: Path) -> None:

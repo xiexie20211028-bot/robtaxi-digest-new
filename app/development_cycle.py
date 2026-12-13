@@ -15,9 +15,11 @@ from app.development_policy import (DevelopmentError, RISK_LEVELS, check_fresh, 
                                     validate_policy, verify_review)
 from app.development_runtime import GitHub, repository_lock, run
 from app.development_recovery import RecoveryBudget
+from app.development_intake import is_product, needs_intake, intake_key, prepare_product
+from app.development_resume import defer_conflicts, recovery_state, reserved_paths
 from app.development_lease import isolated_output, require_exclusive_run, run_directory, unfinished_runs, validate_health_receipt, expired_receipts
 from app.development_budget import (ONE_OFF_TEST_START, budgeted, one_off_test_seconds, remaining_seconds,
-                                    scheduled_start_delay, window_seconds, verifier_for_task, queue_entry_verified)
+                                    scheduled_start_delay, scheduled_window, window_seconds, verifier_for_task, queue_entry_verified)
 from scripts.validate_project_task import primary_task_reference_from_pr_body
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,7 +102,7 @@ def load_policy() -> dict:
 
 
 def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
-    from app.development_budget import delivery_preview, pending_deliveries
+    from app.development_budget import delivery_preview, pending_deliveries, failure_matches
     events = client.events()
     health_queues = [e for e in events if e.get("event") == "health_queue_updated"]
     health_queue = max(health_queues, key=lambda e: (int(e.get("production_run_id", 0)), int(e.get("attempt", 1)), e.get("at", "")), default={})
@@ -114,6 +116,12 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
         require(len(related) < 100, "关联PR列表不完整")
         pulls = [p for p in related if p["state"] == "OPEN" and p.get("baseRefName") == "main"]
         merged_pulls = [p for p in related if p["state"] == "MERGED" and p.get("baseRefName") == "main"]
+    lane = getattr(client, "lane", "legacy")
+    if lane == "product":
+        tasks = [t for t in tasks if is_product(t, policy)]
+        health_tasks = {}
+    if lane == "fault":
+        tasks = [t for t in tasks if t.get("lane") == "fault"]
     main = client.main_sha()
     tasks = [task for task in tasks if task["number"] != policy["control_issue"]]
     # 一次拉取开放任务的正式交接，完整分页；本地缓存丢失不会重新消费调用/合并配额。
@@ -124,22 +132,33 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
     by_issue, merged_by_issue = {}, {}
     for pr in pulls:
         try:
-            issue, _ = primary_task_reference_from_pr_body(pr["body"])
+            primary_issue, _ = primary_task_reference_from_pr_body(pr["body"])
         except Exception:
             continue
-        by_issue.setdefault(issue, []).append(pr)
+        by_issue.setdefault(primary_issue, []).append(pr)
     for pr in merged_pulls:
         try:
-            issue, _ = primary_task_reference_from_pr_body(pr["body"])
+            primary_issue, _ = primary_task_reference_from_pr_body(pr["body"])
         except Exception:
             continue
-        merged_by_issue.setdefault(issue, []).append(pr)
+        merged_by_issue.setdefault(primary_issue, []).append(pr)
     pending = pending_deliveries(events) if budgeted(policy) else []
+    reserved = reserved_paths(client, health_queue, by_issue) if lane == "product" else {}
+    if lane == "product":
+        health_queue = {}
     for task in tasks:
         if "body" in task:
+            task["body"] = task.get("body") or ""
             section = re.search(r"(?ms)^## 验收标准\s*\n(.*?)(?=^## |\Z)", task["body"])
             task["acceptance_clear"] = bool(section and section[1].strip())
         history = records.get(task["number"], [])
+        if lane == "fault" and task.get("reopened_at"):
+            # 旧交付的验收不能抵扣复发后的修复。关联记录仍在原 Issue 可查。
+            reopened = timestamp(task["reopened_at"])
+            merged_by_issue[task["number"]] = [pr for pr in merged_by_issue.get(task["number"], [])
+                                                if timestamp(pr["mergedAt"]) >= reopened]
+            history = [e for e in history if (e.get("_created_at") or e.get("at"))
+                       and timestamp(e.get("_created_at") or e["at"]) >= reopened]
         plans = [e for e in history if e.get("event") == "contract" and
                  e.get("producer") in {"codex-exec", "codex-scheduled"}]
         if plans:
@@ -165,9 +184,17 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                 if dependency_state == "OPEN" and dependency not in task["blockers"]:
                     task["blockers"].append(dependency)
         prs = by_issue.get(task["number"], [])
+        if lane != "legacy" and len(prs) > 1:
+            task["blocked_reason"] = "同一工程单有多个开放主 PR，等待核对"
+            task["events"] = history
+            continue
         require(len(prs) <= 1, f"Issue #{task['number']} 有多个开放主 PR，请先对账")
         if prs:
             task["open_pr"] = prs[0]
+            if lane != "legacy" and (not plans or prs[0].get("headRefName") != policy["branch_prefix"] + str(task["number"])):
+                task["blocked_reason"] = "该 PR 缺少对应的自动化合同或属于人工分支，保留原工作"
+                task["events"] = history
+                continue
             reviews = [e for e in history if e.get("event") == "review"
                        and e.get("producer") == "codex-scheduled"
                        and e.get("head_sha") == prs[0]["headRefOid"] and e.get("base_sha") == main
@@ -182,7 +209,8 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
             ci_failures = [e for e in history if e.get("event") == "run_failed" and e.get("reason") == "ci_failed"
                            and e.get("head_sha") == prs[0]["headRefOid"]]
             task["ci_failed"] = bool(ci_failures)
-            task["review_needed"] = bool(contract) and planned_high and not reviews
+            business = contract.get("production", {}).get("kind") == "task" and task["number"] != 69
+            task["review_needed"] = bool(contract) and (planned_high or business) and not reviews
         elif merged_by_issue.get(task["number"]):
             # 即使进程在合并成功、落回执之前崩溃，也不重新创建 PR。
             task["awaiting_production"] = sorted(merged_by_issue[task["number"]], key=lambda p: p["mergedAt"])[-1]
@@ -198,9 +226,34 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                         and event.get("merge_sha") == (merged_pr.get("mergeCommit") or {}).get("oid")]
             if plans and (not deliveries or (task.get("contract", {}).get("production", {}).get("kind") == "none" and not verified)):
                 task["delivery_recovery"] = True
+            if lane != "legacy" and plans:
+                # 主任务、控制单和状态是三次独立写入。合并已确认时只补回执，不能重做原改动。
+                reservation = next((e for e in reversed(events) if e.get("event") == "reserve"
+                                    and e.get("kind") == "merge" and e.get("issue") == task["number"]
+                                    and e.get("pr") == merged_pr["number"] and e.get("head_sha") == merged_pr["headRefOid"]
+                                    and e.get("contract_digest") == task["contract_digest"]), None)
+                if reservation:
+                    def recorded(book):
+                        return any(e.get("event") == "delivery" and e.get("key") == reservation["key"]
+                                   and e.get("merge_sha") == (merged_pr.get("mergeCommit") or {}).get("oid")
+                                   and all(e.get(k) == reservation[k] for k in ("issue", "pr", "head_sha", "contract_digest"))
+                                   for e in book)
+                    if not recorded(deliveries) or not recorded(events) or task.get("status") in {"开发中", "待验证"}:
+                        task["delivery_recovery"] = True
+                    if task.get("delivery_recovery"):
+                        task["stale"] = False
+                        task["recover_delivery"] = {"key": reservation["key"], "issue": task["number"],
+                                                    "head_sha": merged_pr["headRefOid"], "pr": merged_pr["number"],
+                                                    "merge_sha": merged_pr["mergeCommit"]["oid"],
+                                                    "contract_digest": task["contract_digest"]}
+                elif task.pop("delivery_recovery", False):
+                    task["exclusion_reason"] = "找不到对应的自动合并预留，保留人工交付待核对"
             failures = [e for e in history if e.get("event") == "production_requeue"
-                        and e.get("merge_sha") == (merged_pr.get("mergeCommit") or {}).get("oid")]
+                        and e.get("merge_sha") == (merged_pr.get("mergeCommit") or {}).get("oid")
+                        and (lane == "legacy" or any(failure_matches(prior, e) for prior in deliveries))]
             if failures:
+                task["production_rework"] = failures[-1]["key"]
+                task.pop("recover_delivery", None)
                 task.pop("awaiting_production", None)
                 task.pop("delivery_recovery", None)
                 task["stale"] = not plans or plans[-1].get("at", "") <= failures[-1]["at"]
@@ -216,7 +269,18 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                 task["historical_remaining_scope"] = adoptions[-1]["facts"]["remaining_scope"]
                 task["stale"] = not plans or plans[-1].get("at", "") <= migrated_failure[-1]["at"]
         task["events"] = history
+        if lane == "product" and task.get("status") in {"待办", "Inbox"} and task.get("target") in {"未来", "下周"}:
+            task["blocked_reason"] = "保留原排期，尚未进入当前开发范围"
+            continue
+        if lane == "product" and issue is None and needs_intake(task, policy):
+            task["intake_digest"] = intake_key(task)
+            task["blocked_reason"] = "整理需求，补齐开工资料"
+            continue
         if budgeted(policy):
+            resume = False
+            if lane != "legacy":
+                resume = recovery_state(client, task, history, main, ci_failures if prs else [])
+                defer_conflicts(task, reserved)
             health = health_tasks.get(task["number"], {})
             if health and not queue_entry_verified(health_queue, health):
                 health = {**health, "actionable": False, "blocked_reason": health.get("blocked_reason") or "该事故缺少逐项正式同步证据"}
@@ -224,12 +288,31 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                         health_evidence_digest=health.get("evidence_digest"), health_source=health.get("source_id"))
             if health and not health.get("actionable"):
                 task["blocked_reason"] = health.get("blocked_reason") or "来源异常缺少可代码修复证据"
+            if lane == "fault" and not health and not any(task.get(k) for k in (
+                    "delivery_recovery", "production_rework", "historical_adoption_key")):
+                task["blocked_reason"] = "本期未确认该故障可继续修复，保留既有进度"
             passed_at = max((e.get("at", "") for e in history if e.get("event") == "checkpoint" and e.get("stage") == "tests_passed"), default="")
             task["repair_attempts"] = sum(e.get("event") == "run_failed" and e.get("changed") is True
                                           and e.get("passed") is not True and (not e.get("at") or e["at"] > passed_at) for e in history)
+            if lane != "legacy" and task["repair_attempts"] >= policy["max_repair_attempts"]:
+                failed = [e for e in history if e.get("event") == "run_failed" and e.get("changed") is True
+                          and e.get("passed") is not True and (not e.get("at") or e["at"] > passed_at)]
+                latest = failed[-1]
+                evidence = health.get("evidence_digest") if lane == "fault" else digest(task.get("body"))
+                if (latest.get("evidence_digest") and evidence and latest["evidence_digest"] != evidence
+                        and (lane == "product" or health.get("actionable"))):
+                    # 新事实才允许重评。不能靠重写合同、换运行 ID 或重复旧报告清零。
+                    task["repair_attempts"] = 0
+                    task["stale"] = not plans or plans[-1].get("at", "") <= latest.get("at", "")
+                elif evidence and evidence == latest.get("evidence_digest"):
+                    task["repair_attempts"] = 0
+                    for failure in reversed(failed):
+                        if failure.get("evidence_digest") and failure["evidence_digest"] != evidence:
+                            break
+                        task["repair_attempts"] += 1
             if task.get("risk") not in RISK_LEVELS:
                 task["blocked_reason"] = "风险尚未评估"
-            if task.get("review_needed") and periods(datetime.now(timezone.utc))[0] <= review_available_after(task["open_pr"], history):
+            if task.get("review_needed") and not task.get("ci_failed") and periods(datetime.now(timezone.utc))[0] <= review_available_after(task["open_pr"], history):
                 task["blocked_reason"] = "等待下一天独立复核"
             production = (task.get("contract") or {}).get("production", {})
             blocked_sources = {i.get("source_id") for i in health_queue.get("blocked_incidents", []) if i.get("source_id")}
@@ -239,17 +322,20 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                    for d in (task.get("contract") or {}).get("dependencies", [])):
                 task["blocked_reason"] = "依赖任务的事故记录阻塞，等待核对"
             if production.get("kind") in {"source", "task"}:
-                registration = verifier_for_task(policy, task["number"], events)
+                registration = verifier_for_task(policy, task["number"], events, task.get("contract"))
                 if registration.get("kind") != production["kind"] or (production["kind"] == "source" and registration.get("source_id") != production.get("source_id")):
-                    task["blocked_reason"] = "缺少任务绑定的可信生产验收器"
+                    if lane == "product" and production["kind"] == "task" and not prs:
+                        task["draft_only"] = True
+                    else:
+                        task["blocked_reason"] = "缺少任务绑定的可信生产验收器"
             if not task_exclusion_reason(task, policy):
                 releases = [e for e in history if e.get("event") == "task_released" and e.get("stage") == "blocked"]
                 release = releases[-1] if releases else {}
-                same_block = (bool(release) and release.get("evidence_key") not in LEGACY_REVIEW_WAITS
+                same_block = (not resume and bool(release) and release.get("evidence_key") not in LEGACY_REVIEW_WAITS
                               and release.get("evidence_digest") == (task.get("health_evidence_digest") or task.get("contract_digest"))
                               and not released_for_review_changes(release, history)
                               and not tested_replacement_for_gate(task, release, history))
-                if prs and (task["ci_failed"] or same_block):
+                if prs and not task.get("refresh_required") and (task["ci_failed"] or same_block):
                     from app.development_project_gate import project_gate_recovery
                     recovery = project_gate_recovery(client, task, history, main)
                     covered = set(recovery.get("covered_failure_keys", []))
@@ -317,8 +403,14 @@ def active_claim(events: list[dict], issue: int, now: datetime) -> dict | None:
 
 
 def initialize_run(client: GitHub, policy: dict, run_id: str, *, start: bool = False, trigger: str | None = None,
+                   lane: str | None = None,
                    entry_at: str | None = None, one_off_test: bool = False) -> dict:
     require(trigger in {None, "manual", "schedule"}, "运行触发方式无效")
+    if lane:
+        require(lane in {"product", "fault"} and policy.get("split_dispatch") is True
+                and budgeted(policy) and policy["mode"] == "active" and not one_off_test, "分流策略未启用")
+    if start and trigger == "schedule" and policy.get("split_dispatch"):
+        require(bool(lane), "定时运行必须指定 --lane fault 或 product")
     require(not one_off_test or (start and trigger == "manual" and budgeted(policy) and policy["mode"] == "active"),
             "单次实测仅允许在 active v3 下用 manual 显式启动")
     require(bool(re.fullmatch(r"[A-Za-z0-9_-]{8,100}", run_id or "")), "必须提供本次Codex任务ID --run-id")
@@ -334,7 +426,11 @@ def initialize_run(client: GitHub, policy: dict, run_id: str, *, start: bool = F
         require(start, "本次运行尚未登记；运行开始先inspect --start-run")
         assert_trusted_checkout(client)
         now = datetime.now(timezone.utc)
-        window = one_off_test_seconds(now, events) if one_off_test else window_seconds(now)
+        if lane:
+            slot, window = scheduled_window(now, lane)
+            require(bool(slot), "未处于本流程已批准的执行时段")
+        else:
+            window = one_off_test_seconds(now, events) if one_off_test else window_seconds(now)
         available = min(window, remaining_seconds(events, policy, now))
         require(available > 120, "清醒窗口未开放、每日累计预算耗尽或仅剩收尾时间")
         previous = {"event": "run_started", "key": key, "run_id": run_id, "at": now.isoformat(),
@@ -343,9 +439,20 @@ def initialize_run(client: GitHub, policy: dict, run_id: str, *, start: bool = F
                     "trigger": trigger or "manual", "entry_at": entry_at or now.isoformat(),
                     "owner": run_id, "expired_predecessors": [e["run_id"] for e in unfinished_runs(events)
                         if timestamp(e["deadline"]) <= now]}
+        if lane:
+            previous.update(lane=lane, slot=slot)
         if one_off_test:
             previous["one_off_test_at"] = ONE_OFF_TEST_START.isoformat()
         client.append(previous)
+    require(not lane or previous.get("lane") == lane, "不能跨流程接管运行")
+    client.lane = previous.get("lane", "legacy")
+    if client.lane != "legacy":
+        require(policy.get("split_dispatch") is True and client.lane in {"fault", "product"},
+                "该流程已停用")
+        slot, seconds = scheduled_window(timestamp(previous["at"]), client.lane)
+        require(slot and slot == previous.get("slot") and
+                timestamp(previous["deadline"]) <= timestamp(previous["at"]) + timedelta(seconds=seconds),
+                "正式场次与截止时间不符")
     if budgeted(policy):
         require(previous.get("policy_schema") == policy["schema_version"], "旧策略上下文不能升级预算；先结束或等待原租约过期")
     require(timestamp(previous["deadline"]) <= timestamp(previous["at"]) + timedelta(seconds=policy["task_lease_seconds"]), "正式运行预算越界")
@@ -397,7 +504,7 @@ def require_owner(client: GitHub, claim_event: dict) -> None:
 
 
 def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None) -> dict:
-    if budgeted(policy):
+    if budgeted(policy) and getattr(client, "lane", "legacy") != "product":
         require(any(e.get("event") == "health_queue_updated" and e.get("run_id") == client.run_id
                     and e.get("global_state_valid") is True for e in state["events"]),
                 "本轮尚无可信健康同步证明，不能用旧队列绕过公共故障")
@@ -407,6 +514,10 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
     requested = issue or (state.get("next_action") or {}).get("issue")
     task = next((row for row in state["tasks"] if row["number"] == requested), None)
     require(bool(task), "没有可领取的正式任务")
+    lane = getattr(client, "lane", "legacy")
+    if lane != "legacy":
+        require((lane == "fault" and task.get("lane") == "fault") or
+                (lane == "product" and is_product(task, policy)), "任务不属于本次运行")
     require(policy["mode"] != "pilot" or requested == policy["pilot_issue"], "试点阶段不能领取其他任务")
     action = (state.get("next_action") or {}).get("kind")
     require((state.get("next_action") or {}).get("issue") == requested, "任务不是当前确定性队列首项")
@@ -440,7 +551,8 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
                     if e.get("event") == "task_claimed"), "另一任务仍有有效租约")
     if getattr(client, "budget", None):
         started = any(e.get("event") == "task_claimed" and e.get("issue") == requested and e.get("day") == day for e in state["events"])
-        require(started or client.budget.remaining() >= 900, "剩余不足15分钟，不领取新任务")
+        threshold = 900 if lane == "legacy" else 480
+        require(started or client.budget.remaining() >= threshold, f"剩余不足{threshold // 60}分钟，不领取新任务")
     if budgeted(policy):
         sequence = sum(e.get("event") == "task_claimed" and e.get("run_id") == client.run_id for e in state["events"]) + 1
         key = f"task:{client.run_id}:{requested}:{sequence}"
@@ -454,6 +566,12 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
              "run_id": getattr(client, "run_id", None), "lease_until": deadline.isoformat()}
     if task.get("project_gate_failure_keys") and action in {"review", "delivery"}:
         event["project_gate_failure_keys"] = task["project_gate_failure_keys"]
+    if action == "delivery" and task.get("recover_delivery"):
+        event["recover_delivery"] = task["recover_delivery"]
+    if lane != "legacy" and action == "execute" and task.get("open_pr"):
+        pr = task["open_pr"]
+        event.update(repair_pr=pr["number"], repair_head_sha=pr["headRefOid"],
+                     repair_base_sha=state["main_sha"], repair_branch=pr["headRefName"])
     set_status(client, requested, "待验证" if action in {"review", "delivery"} else "开发中")
     client.append(event)
     client.append(event, requested)
@@ -498,6 +616,13 @@ def release_task(client: GitHub, policy: dict, state: dict, issue: int, stage: s
                   and e.get("base_sha") == state["main_sha"] and e.get("contract_digest") == task.get("contract_digest")]
     elif stage == "waiting_production":
         proofs = [e for e in history if e.get("event") == "delivery" and e.get("at", "") >= claimed["at"]]
+        if claimed.get("recover_delivery"):
+            identity = claimed["recover_delivery"]
+            def copies(rows):
+                return [{k: v for k, v in e.items() if not k.startswith("_")} for e in rows
+                        if e.get("event") == "delivery" and all(e.get(k) == v for k, v in identity.items())]
+            proofs = copies(history)
+            require(len(proofs) == 1 and proofs == copies(events), "补记交付需要两侧同一回执")
         if not proofs and task.get("open_pr"):
             from app.development_budget import delivery_preview, pending_deliveries
             related = [r for r in delivery_preview(client, task, pending_deliveries(events), events)
@@ -582,12 +707,15 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
     require(policy["mode"] != "pilot" or issue == policy["pilot_issue"], "试点阶段不能写入其他任务")
     task = next((row for row in state["tasks"] if row["number"] == issue), None)
     require(bool(task) and task["state"] == "OPEN", "检查点必须关联开放的正式任务")
+    if policy.get("split_dispatch"):
+        require(not {policy["labels"]["human"], policy["labels"]["paused"]}.intersection(task.get("labels", [])),
+                "已暂停或待决策，保留当前进度")
     kind = payload.get("event")
     if kind == "contract":
         return checkpoint_contract(client, state, task, payload.get("contract"))
     now = datetime.now(timezone.utc)
     claim_event = active_claim(state.get("events", []) if budgeted(policy) else task.get("events", []), issue, now)
-    require(bool(claim_event), "没有当前有效的90分钟任务租约")
+    require(bool(claim_event), "没有当前有效的任务租约")
     require_owner(client, claim_event)
     require(claim_event.get("contract_digest") == task.get("contract_digest") or
             any(e.get("event") == "contract" and e.get("claim_key") == claim_event.get("key")
@@ -608,6 +736,14 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
              "issue": issue, "stage": stage, "summary": summary.strip(), "head_sha": head_sha,
              "claim_key": claim_event["key"], "contract_digest": task["contract_digest"],
              "changed": changed, "at": now.isoformat()}
+    if getattr(client, "lane", "legacy") != "legacy":
+        event.update(base_sha=state["main_sha"], lane=client.lane)
+        if kind == "run_failed":
+            reason = payload.get("reason", "blocked")
+            require(reason in {"network", "interrupted", "tests_failed", "blocked", "reserved_decision"},
+                    "未知失败类别")
+            event.update(reason=reason, evidence_digest=task.get("health_evidence_digest") if client.lane == "fault"
+                         else digest(task.get("body")))
     if "cause_key" in payload:
         cause_key = payload["cause_key"]
         pr = task.get("open_pr") or {}
@@ -628,12 +764,15 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
 def cloud_heartbeat(client: GitHub, policy: dict, output: Path) -> dict:
     if not policy.get("heartbeat_enabled"):
         return {"skipped": "研发调度尚未启用，不制造离线告警"}
-    event = heartbeat_transition(client.events(), datetime.now(timezone.utc), policy["heartbeat_hours"])
+    from app.development_digest import split_heartbeat_transition
+    from app.development_notifications import heartbeat_message
+    transition = split_heartbeat_transition if policy.get("split_dispatch") else heartbeat_transition
+    event = transition(client.events(), datetime.now(timezone.utc), policy["heartbeat_hours"])
     if event is None:
         return {"skipped": "状态无变化"}
     # 状态变化是通知来源；发送器独立按逐渠道回执恢复，不能用此事件代表送达。
     client.append(event)
-    message = "研发巡检超过 36 小时未成功；云端新闻生产不受影响。请检查本机网络、Shadowrocket、Codex 登录及桌面应用。" if event["status"] == "stale" else "研发巡检已恢复，继续从 GitHub 正式状态接续。"
+    message = heartbeat_message(event)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(message, encoding="utf-8")
     return event
@@ -641,7 +780,8 @@ def cloud_heartbeat(client: GitHub, policy: dict, output: Path) -> dict:
 
 def health_heartbeat(client, receipt):
     validate_health_receipt(receipt, client.run_id)
-    client.task(client.policy["control_issue"])
+    if getattr(client, "lane", "legacy") != "fault":
+        client.task(client.policy["control_issue"])
     key = f"heartbeat:{digest(receipt)}"
     existing = next((e for e in client.events() if e.get("event") == "heartbeat" and e.get("key") == key), None)
     if existing:
@@ -655,14 +795,15 @@ def health_heartbeat(client, receipt):
 def main() -> int:
     from app.health_loop_sync import SyncError
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["inspect", "dispatch", "claim", "checkpoint", "release", "heartbeat", "cloud-heartbeat", "verify-production", "sync-health", "finish"])
+    parser.add_argument("action", choices=["inspect", "dispatch", "prepare", "claim", "checkpoint", "release", "heartbeat", "cloud-heartbeat", "verify-production", "sync-health", "finish"])
     parser.add_argument("--stage", choices=["planned", "tests_passed", "pr_created", "waiting_ci", "waiting_review", "waiting_production", "changes_requested", "blocked"])
     parser.add_argument("--out", default=None)
     parser.add_argument("--stop-reason", help="失败收尾时已核实的中断原因")
     parser.add_argument("--outcome", choices=["progress", "waiting_production", "needs_approval", "no_eligible_task", "failed"], default="no_eligible_task")
     parser.add_argument("--issue", type=int)
     parser.add_argument("--run-id", default=os.environ.get("CODEX_THREAD_ID", ""), help="本次Codex任务ID，所有阶段复用")
-    parser.add_argument("--start-run", action="store_true", help="运行开始时登记90分钟截止时间；不领取研发任务")
+    parser.add_argument("--start-run", action="store_true", help="登记本轮执行窗口与累计预算")
+    parser.add_argument("--lane", choices=["fault", "product"], help="故障修复或正式需求，后续按 run-id 恢复")
     parser.add_argument("--one-off-test", action="store_true", help="#169 单次临时窗口，仅供手动归类的实测启动")
     parser.add_argument("--apply", action="store_true", help="生产验收写回正式状态；省略则只读")
     parser.add_argument("--historical-maintenance", action="store_true", help="只验收--issue指定的历史登记，不改变pilot开发授权")
@@ -684,7 +825,8 @@ def main() -> int:
         entry_at = datetime.now(timezone.utc)
         if args.start_run and args.trigger == "schedule":
             # 宿主可能提前唤起。等待期间不占仓库锁，不申请租约或写业务记录。
-            delay = scheduled_start_delay(entry_at)
+            require(args.lane or not policy.get("split_dispatch"), "旧单任务入口已停用")
+            delay = scheduled_start_delay(entry_at, args.lane)
             if delay:
                 time.sleep(delay)
         with repository_lock(policy["repository"]):
@@ -692,18 +834,26 @@ def main() -> int:
                       else Path(args.out or ".local/robtaxi-development/snapshot.json"))
             if args.start_run:
                 require(args.action == "inspect" and policy["mode"] in {"pilot", "active"}, "只能在正式运行起点登记预算")
+                if policy.get("split_dispatch"):
+                    require(args.lane and args.trigger, "登记运行必须声明流程和触发来源，不能沿用单任务窗口")
                 result = initialize_run(client, policy, args.run_id, start=True, trigger=args.trigger,
-                                        entry_at=entry_at.isoformat(), one_off_test=args.one_off_test)
+                                        entry_at=entry_at.isoformat(), one_off_test=args.one_off_test, lane=args.lane)
                 print(json.dumps(result, ensure_ascii=False))
                 return 0
             if args.run_id and args.action != "cloud-heartbeat":
                 initialize_run(client, policy, args.run_id)
-            if args.action in {"claim", "checkpoint", "release", "heartbeat", "finish"} or (args.action in {"verify-production", "sync-health"} and args.apply):
+                require(not args.lane or client.lane == args.lane, "不能切换已登记运行的流程")
+                require(getattr(client, "lane", "legacy") != "product" or args.action not in {"sync-health", "heartbeat"},
+                        "需求流程不能写入故障同步和心跳")
+            if args.action in {"prepare", "claim", "checkpoint", "release", "heartbeat", "finish"} or (args.action in {"verify-production", "sync-health"} and args.apply):
                 require(client.budget is not None, "写操作必须关联已登记的run-id")
                 assert_trusted_checkout(client)
             if args.action == "dispatch":
                 from app.development_dispatch import dispatch
                 result = dispatch(client, policy, output.parent)
+            elif args.action == "prepare":
+                require(args.issue and args.event and args.apply, "prepare 要求 --apply、--issue 和 --event")
+                result = prepare_product(client, args.issue, json.loads(Path(args.event).read_text()))
             elif args.action == "sync-health":
                 from app.development_health import sync_health
                 result = sync_health(client, policy, output.parent / "health", apply=args.apply)

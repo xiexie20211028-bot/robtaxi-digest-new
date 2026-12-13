@@ -176,6 +176,9 @@ def main() -> int:
     else:
         uuid_seed = f"{date_text}|{text}|{args.html_url.strip()}"
     message_uuid = hashlib.sha1(uuid_seed.encode("utf-8", errors="ignore")).hexdigest()
+    # 只保留实际发送的日报正文指纹，与同批归档比对。手动消息不提供验收凭据。
+    body = text.removesuffix(f"\n\n完整网页：{args.html_url.strip()}") if args.html_url.strip() else text
+    digest_info = {} if args.text.strip() else {"digest_sha256": hashlib.sha256(body.encode()).hexdigest()}
 
     if webhook_url:
         try:
@@ -183,7 +186,8 @@ def main() -> int:
             mark_stage(report_file, "notify", "success")
             patch_report(
                 report_file,
-                feishu_push_status={"status": "sent_webhook", "error": "", "message_uuid": message_uuid, "resp": resp},
+                feishu_push_status={"status": "sent_webhook", "error": "", "message_uuid": message_uuid, "resp": resp,
+                                    **digest_info},
             )
             _write_github_output(args.github_output, sent=True, status="sent_webhook")
             print(f"[notify] sent via webhook uuid={message_uuid}")
@@ -223,6 +227,7 @@ def main() -> int:
                 "error": "",
                 "message_id": message_id,
                 "message_uuid": message_uuid,
+                **digest_info,
             },
         )
         _write_github_output(args.github_output, sent=True, status="sent")

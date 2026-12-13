@@ -125,6 +125,8 @@ def validate_contract(contract: dict, issue: int | None = None) -> None:
     production = contract.get("production", {})
     require(production.get("kind") in {"none", "source", "task"}, "缺少生产验收方式")
     require(isinstance(production.get("checks"), list) and bool(production["checks"]), "缺少生产验证/免观察理由")
+    if "required_runs" in production:
+        require(type(production["required_runs"]) is int and production["required_runs"] >= 1, "连续生产次数无效")
     if production["kind"] == "source":
         require(bool(production.get("source_id")), "源恢复必须指定 source_id")
 
@@ -193,7 +195,7 @@ def select_tasks(tasks: list[dict], policy: dict) -> dict:
         if task.get("stale") or task.get("repair_attempts", 0) >= policy["max_repair_attempts"]:
             planning.append(task)
             continue
-        if task.get("changes_requested") or task.get("ci_failed"):
+        if any(task.get(k) for k in ("changes_requested", "ci_failed", "refresh_required", "retest_required")):
             candidates.append(task)
             continue
         if task.get("review_needed"):
@@ -277,23 +279,18 @@ def production_status(contract: dict, merge_sha: str, runs: list[dict]) -> str:
         return "observing"
     if contract["production"]["kind"] == "none":
         return "complete"
-    if count_source:
-        # GitHub 的同一 run 重跑会更换 attempt；只采用最新一次产物。
-        latest = {}
-        for run in runs:
-            previous = latest.get(run["id"])
-            if previous is None or run.get("attempt", 0) > previous.get("attempt", 0):
-                latest[run["id"]] = run
-        runs = list(latest.values())
-    seen, successes = set(), 0
-    for run in sorted(runs, key=lambda row: timestamp(row["created_at"])):
-        if run["id"] in seen:
-            continue
-        seen.add(run["id"])
+    # GitHub 的同一 run 重跑会更换 attempt；只采用最新一次产物。
+    latest = {}
+    for run in runs:
+        previous = latest.get(run["id"])
+        if previous is None or run.get("attempt", 0) > previous.get("attempt", 0):
+            latest[run["id"]] = run
+    successes = 0
+    for run in sorted(latest.values(), key=lambda row: timestamp(row["created_at"])):
         if run.get("event") != "schedule":
             continue
         if not run.get("contains_merge"):
-            if count_source:
+            if contract["production"]["kind"] == "source":
                 successes = 0
             continue
         source = contract["production"].get("source_id")
@@ -307,11 +304,14 @@ def production_status(contract: dict, merge_sha: str, runs: list[dict]) -> str:
                 continue
             if count == 0:
                 return "requeue"
-        if not run.get("acceptance_passed"):
+        if run.get("acceptance_passed") is not True:
             return "requeue"
         successes += 1
     from .health_history import required_recovery_runs
-    required = required_recovery_runs(contract.get("issue"), minimum=int(contract["production"].get("required_runs", 2))) if contract["production"]["kind"] == "source" else 1
+    if contract["production"]["kind"] == "source":
+        required = required_recovery_runs(contract.get("issue"), minimum=int(contract["production"].get("required_runs", 2)))
+    else:
+        required = max(1, int(contract["production"].get("required_runs", 1)))
     return "complete" if successes >= required else "observing"
 
 

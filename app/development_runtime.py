@@ -9,12 +9,14 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.development_policy import DevelopmentError, digest, require, timestamp
+from app import development_faults as faults
 from app.development_recovery import ReadAttemptsExhausted, RecoveryBudget, RequestFailure, diagnostic
 from scripts.validate_project_task import _graphql_query, item_fields
 
@@ -132,6 +134,7 @@ class GitHub:
     def __init__(self, policy: dict):
         self.policy = policy
         self.repo = policy["repository"]
+        self.lane = "legacy"
         self.budget: RecoveryBudget | None = None
         self.run_id: str | None = None
         self.run_started: dict | None = None
@@ -198,6 +201,9 @@ class GitHub:
 
     def events(self, issue: int | None = None) -> list[dict]:
         comments = self.paginate(f"repos/{self.repo}/issues/{issue or self.policy['control_issue']}/comments?per_page=100")
+        return self.events_from_comments(comments)
+
+    def events_from_comments(self, comments: list[dict]) -> list[dict]:
         result = []
         for comment in comments:
             if comment.get("user", {}).get("login") not in self.policy["trusted_actors"] + ["github-actions[bot]"]:
@@ -238,15 +244,20 @@ class GitHub:
             raise
 
     def task(self, number: int) -> dict:
-        """单任务Project字段及原生依赖，不扫描其他任务的评论。"""
+        """云端复核没有定时任务上下文，先在仓库确认工单身份。"""
+        issue = faults.repository_issue(self, number)
+        if faults.REPAIR_LABEL in faults.labels(issue):
+            item = faults.fault_item(self, issue)
+            return self._task_row(issue, item)
+        require(self.lane != "fault", "故障任务缺少可信登记")
         owner, name = self.repo.split("/", 1)
         query = '''query($owner:String!,$name:String!,$number:Int!) {
           repository(owner:$owner,name:$name) { issue(number:$number) {
-            number title body state assignees(first:1){totalCount}
+            number title body state author{login} createdAt assignees(first:1){totalCount}
             labels(first:100){nodes{name} pageInfo{hasNextPage}}
             blockedBy(first:100){totalCount nodes{number state repository{nameWithOwner}}}
             projectItems(first:100){pageInfo{hasNextPage} nodes{
-              project{number owner{... on User{login} ... on Organization{login}}}
+              id isArchived project{number owner{... on User{login} ... on Organization{login}}}
               fieldValues(first:100){pageInfo{hasNextPage} nodes{
                 ... on ProjectV2ItemFieldSingleSelectValue{name field{... on ProjectV2FieldCommon{name}}}
                 ... on ProjectV2ItemFieldNumberValue{number field{... on ProjectV2FieldCommon{name}}}
@@ -260,13 +271,23 @@ class GitHub:
         item = ((data.get("data") or {}).get("repository") or {}).get("issue")
         require(bool(item), "正式Issue不可访问")
         require(not item["projectItems"]["pageInfo"]["hasNextPage"] and not item["labels"]["pageInfo"]["hasNextPage"], "任务字段列表被截断")
-        project = next((p for p in item["projectItems"]["nodes"] if p["project"]["number"] == self.policy["project_number"]
+        project = next((p for p in item["projectItems"]["nodes"] if not p.get("isArchived")
+                        and p["project"]["number"] == self.policy["project_number"]
                         and p["project"]["owner"]["login"] == self.policy["project_owner"]), None)
         require(bool(project) and not project["fieldValues"]["pageInfo"]["hasNextPage"], "任务未加入总盘或字段不完整")
         require(item["blockedBy"]["totalCount"] <= 100, "依赖列表不完整")
         require(all(d["repository"]["nameWithOwner"] == self.repo for d in item["blockedBy"]["nodes"]), "跨仓库依赖需人工评估")
+        return self._task_row(item, project)
+
+    @staticmethod
+    def _task_row(item: dict, project: dict) -> dict:
         fields = item_fields(project)
         return {"number": item["number"], "title": item["title"], "body": item["body"], "state": item["state"],
+                "author": (item.get("author") or {}).get("login"), "created_at": item.get("createdAt"),
+                "item_id": project.get("id"), "fields": fields,
+                "lane": "fault" if project.get("incident_key") else "product",
+                "incident_key": project.get("incident_key"), "alert_issue": project.get("alert_issue"),
+                "reopened_at": project.get("reopened_at"),
                 "status": fields.get("Status"), "priority": fields.get("Priority", "P3"), "risk": fields.get("Change Risk"),
                 "target": fields.get("Target"), "route": fields.get("Route"), "type": fields.get("Task Type"),
                 "assignees": item["assignees"]["totalCount"], "labels": [v["name"] for v in item["labels"]["nodes"]],
@@ -274,11 +295,17 @@ class GitHub:
 
     def set_project_status(self, number: int, status: str) -> None:
         """仅查询当前Issue的目标总盘字段，复用本次运行的恢复与截止预算。"""
+        if number != self.policy["control_issue"]:
+            issue = faults.repository_issue(self, number)
+            if faults.REPAIR_LABEL in faults.labels(issue):
+                faults.set_status(self, issue, status)
+                return
+            require(self.lane != "fault", "故障任务缺少可信登记")
         owner, name = self.repo.split("/", 1)
         query = '''query($owner:String!,$name:String!,$number:Int!) {
           repository(owner:$owner,name:$name) { issue(number:$number) {
             projectItems(first:100){pageInfo{hasNextPage} nodes{
-              id project{id number viewerCanUpdate owner{... on User{login} ... on Organization{login}}
+              id isArchived project{id number viewerCanUpdate owner{... on User{login} ... on Organization{login}}
                 field(name:"Status"){... on ProjectV2SingleSelectField{id options{id name}}}}
               fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}
             }}
@@ -290,7 +317,7 @@ class GitHub:
         item = ((data.get("data") or {}).get("repository") or {}).get("issue")
         require(bool(item) and not item["projectItems"]["pageInfo"]["hasNextPage"], "任务不存在或总盘列表不完整")
         matches = [p for p in item["projectItems"]["nodes"]
-                   if p["project"]["number"] == self.policy["project_number"]
+                   if not p.get("isArchived") and p["project"]["number"] == self.policy["project_number"]
                    and p["project"]["owner"]["login"] == self.policy["project_owner"]]
         require(len(matches) == 1, "当前任务未唯一关联目标总盘")
         target = matches[0]
@@ -344,6 +371,17 @@ class GitHub:
         return list({p for row in files for p in (row.get("filename"), row.get("previous_filename")) if p})
 
     def tasks(self) -> list[dict]:
+        if self.lane == "fault":
+            rows = self.paginate(f"repos/{self.repo}/issues?labels={faults.REPAIR_LABEL}&state=open&per_page=100")
+            tasks = []
+            for row in rows:
+                if "pull_request" in row:
+                    continue
+                try:
+                    tasks.append(self.task(row["number"]))
+                except faults.FaultRecordError as exc:
+                    print(f"隔离未通过登记核验的修复单 #{row['number']}：{exc}", file=sys.stderr)
+            return tasks
         query = _graphql_query().replace("blockedBy(first: 100) {", "blockedBy(first: 100) { totalCount")
         after, tasks = None, []
         while True:
@@ -356,14 +394,10 @@ class GitHub:
                 content = item.get("content") or {}
                 if content.get("repository", {}).get("nameWithOwner") != self.repo or "number" not in content:
                     continue
-                fields = item_fields(item)
+                if self.lane == "product" and (item.get("isArchived") or faults.managed_issue(content)):
+                    continue
                 require(content.get("blockedBy", {}).get("totalCount", 0) <= 100, "依赖列表被截断")
-                tasks.append({"number": content["number"], "title": content["title"], "body": content["body"],
-                              "state": content["state"], "status": fields.get("Status"), "priority": fields.get("Priority", "P3"),
-                              "risk": fields.get("Change Risk"), "target": fields.get("Target"), "route": fields.get("Route"),
-                              "type": fields.get("Task Type"), "assignees": content["assignees"]["totalCount"],
-                              "labels": [v["name"] for v in content["labels"]["nodes"]],
-                              "blockers": [v["number"] for v in content["blockedBy"]["nodes"] if v["state"] == "OPEN"]})
+                tasks.append(self._task_row(content, item))
             if not page["pageInfo"]["hasNextPage"]:
                 break
             after = page["pageInfo"]["endCursor"]
@@ -382,9 +416,11 @@ class GitHub:
 
     def label(self, issue: int, state: str) -> None:
         label = self.policy["labels"][state]
-        self.gh("label", "create", label, "--repo", self.repo, "--color", "BFD4F2", "--description", "无人值守研发交接阶段", "--force")
-        managed = set(self.policy["labels"].values()) - {self.policy["labels"]["paused"]}
+        held = {self.policy["labels"]["paused"], self.policy["labels"]["human"]}
+        managed = set(self.policy["labels"].values()) - held
         current = {v["name"] for v in self.api(f"repos/{self.repo}/issues/{issue}")["labels"]}
+        require(not current.intersection(held - {label}), "人工保留或暂停状态已变化，不再切换阶段")
+        self.gh("label", "create", label, "--repo", self.repo, "--color", "BFD4F2", "--description", "无人值守研发交接阶段", "--force")
         args = ["issue", "edit", str(issue), "--repo", self.repo, "--add-label", label]
         for old in sorted((current & managed) - {label}):
             args += ["--remove-label", old]

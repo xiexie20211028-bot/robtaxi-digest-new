@@ -180,11 +180,16 @@ def evaluate_health(
     notify_expected: bool,
     feishu_status: str,
     wecom_status: str,
+    evaluated: set[str] | None = None,
 ) -> tuple[list[Finding], dict[str, Any]]:
     findings: list[Finding] = []
+    evaluated = evaluated if evaluated is not None else set()
+    evaluated.update({"github_build", "run_report"})
     thresholds = _load_thresholds(config)
 
     build_ok = build_status == "success"
+    if build_ok:
+        evaluated.update({"github_tests", "github_deploy"})
     if not build_ok:
         _add_finding(
             findings,
@@ -235,6 +240,10 @@ def evaluate_health(
     stage_status = stage_status if isinstance(stage_status, dict) else {}
     for stage in CORE_STAGES:
         status = str(stage_status.get(stage, "pending"))
+        if status == "success":
+            evaluated.update({f"stage_{stage}", f"stage_{stage}_unexpected"})
+            if stage == "enrich":
+                evaluated.add("stage_enrich_partial")
         if status in {"failed", "pending", ""}:
             _add_finding(
                 findings,
@@ -261,6 +270,7 @@ def evaluate_health(
             )
 
     expected_start, expected_end = _expected_window(date_text)
+    evaluated.add("beijing_window")
     observed_start = str(report.get("window_start_bj", ""))
     observed_end = str(report.get("window_end_bj", ""))
     if observed_start != expected_start or observed_end != expected_end:
@@ -307,6 +317,8 @@ def evaluate_health(
             )
 
     source_rate = len(failed_required) / len(required_stats) if required_stats else 0.0
+    if required_stats:
+        evaluated.add("required_source_failure_rate")
     source_severity = _source_severity(source_rate, thresholds)
     _add_finding(
         findings,
@@ -319,6 +331,8 @@ def evaluate_health(
         failed_sources=failed_required,
     )
     if str(report.get("active_profile", "")) == "agent_domestic":
+        if report.get("agent_import_status") and report["agent_import_status"] != "legacy_rollback":
+            evaluated.update({"domestic_industry_agent", "domestic_industry_agent_rollback"})
         agent_import_status = str(report.get("agent_import_status", ""))
         if agent_import_status in {"missing", "agent_failed"}:
             _add_finding(
@@ -351,6 +365,10 @@ def evaluate_health(
     summary_total = _safe_int(report.get("summary_structured_count", report.get("brief_count", 0)))
     summary_fallback = _safe_int(report.get("summarize_fail_count", 0))
     summary_rate = summary_fallback / summary_total if summary_total else 0.0
+    if summary_total:
+        evaluated.add("summary_fallback_rate")
+    if report.get("editorial_digest_fallback_used") is False:
+        evaluated.add("editorial_digest_fallback")
     summary_severity = _summary_severity(summary_rate, thresholds)
     _add_finding(
         findings,
@@ -380,6 +398,10 @@ def evaluate_health(
     total_in = _safe_int(report.get("relevance_total_in", 0))
     kept = _safe_int(report.get("relevance_kept", 0))
     dropped = _safe_int(report.get("relevance_dropped", 0))
+    if all(type(report.get(k)) is int for k in ("relevance_total_in", "relevance_kept", "relevance_dropped")):
+        evaluated.add("relevance_conservation")
+        if kept > 0 and type(report.get("brief_count")) is int:
+            evaluated.update({"brief_exceeds_kept", "brief_empty_after_kept"})
     if total_in != kept + dropped:
         _add_finding(
             findings,
@@ -399,6 +421,8 @@ def evaluate_health(
         candidate = _safe_int(counts.get("candidate", 0))
         filtered = _safe_int(counts.get("filtered", 0))
         method_kept = _safe_int(counts.get("kept", 0))
+        if all(type(counts.get(k)) is int for k in ("candidate", "filtered", "kept")):
+            evaluated.add(f"funnel_{method}")
         if candidate != filtered + method_kept:
             _add_finding(
                 findings,
@@ -477,6 +501,8 @@ def evaluate_health(
                 )
                 continue
             expected = _safe_int(report.get(report_key, 0))
+            if actual == expected and type(report.get(report_key)) is int:
+                evaluated.update({f"artifact_{check_id}", f"artifact_{check_id}_invalid", f"artifact_{check_id}_count"})
             if actual != expected:
                 _add_finding(
                     findings,
@@ -489,6 +515,7 @@ def evaluate_health(
                 )
 
         digest_path = workspace / "artifacts" / "digest" / date_text / "daily_digest.json"
+        evaluated.update({"artifact_daily_digest", "artifact_site"})
         try:
             digest = read_json(digest_path)
             if not isinstance(digest, dict):
@@ -516,6 +543,8 @@ def evaluate_health(
     if notify_expected and build_ok and deploy_status == "success":
         statuses = [feishu_status, wecom_status]
         failures = [status for status in statuses if status not in SAFE_NOTIFY_STATUSES]
+        if not failures and notify_job_status == "success":
+            evaluated.update({"notify_all_failed", "notify_partial_failed", "github_notify_job"})
         if len(failures) == 2:
             _add_finding(
                 findings,
@@ -589,7 +618,9 @@ def build_health_report(
     except Exception as exc:
         report_error = _sanitize_text(exc)
 
+    evaluated = set()
     findings, metrics = evaluate_health(
+        evaluated=evaluated,
         date_text=date_text,
         workspace=workspace,
         config=config,
@@ -639,6 +670,7 @@ def build_health_report(
             "wecom_status": wecom_status,
         },
         "metrics": metrics,
+        "passed_checks": sorted(evaluated - {item.check_id for item in findings}),
         "findings": [asdict(item) for item in findings],
         "source_report": {
             "path": str(report_path.relative_to(workspace)),
