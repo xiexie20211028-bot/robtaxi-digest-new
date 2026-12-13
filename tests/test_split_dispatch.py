@@ -162,6 +162,96 @@ def test_recover_pony_old_base_and_missing_test_without_reusing_approval():
     assert select_tasks([task], b.policy)["next_action"] is None
 
 
+@pytest.mark.parametrize("change", [
+    None, "no_refresh", "wrong_ancestor", "missing_proof", "new_head", "new_base", "new_main",
+    "paused", "dependency", "expired", "main_after_draft",
+])
+def test_pony_refresh_claim_allows_only_original_draft(monkeypatch, change):
+    """#190 的实际版本。把正式派工和退草稿串起来，不能用旧复核直接交付。"""
+    from scripts import development_delivery as delivery
+    from scripts.validate_development_delivery import github_gate
+
+    main = "7ce974f4ddfe2ef900486416f642e812b6d9f851"
+    head = "60cacb18f7b0ce60378f04fe7976a2dad139a5e5"
+    old = "de6c5e96c72dfa9d9eaaffeea6d0ff1a32de5dcc"
+    b = Board(190)
+    b.lane = "fault"
+    b.main_sha = lambda: main
+    b.row.update(lane="fault", type="Bug", status="待验证", assignees=1, labels=["robtaxi-repair"])
+    branch = "codex/development-190"
+    contract = dict(schema_version="robtaxi-execution-v1", issue=190, version=3,
+                    base_sha="b9055d501a2d627778865f87e08ebbbfab0c8e32",
+                    goal="恢复小马新闻", acceptance=["连续两次非空"], allowed_paths=["sources.json"],
+                    relevant_paths=["sources.json"], risk="Medium", risk_reason="单源", dependencies=[],
+                    tests=["新闻卡片回放"], rollback_conditions=["采集为空"], reserved_decisions=[],
+                    production=dict(kind="source", source_id="pony_news_structured", checks=["连续两次健康"]))
+    b.append(dict(event="contract", producer="codex-scheduled", contract=contract), 190)
+    b.append(dict(event="run_failed", reason="ci_failed", head_sha=head, changed=False), 190)
+    b.append(dict(event="run_started", run_id=b.run_id, key="run:" + b.run_id,
+                  at=datetime.now(timezone.utc).isoformat(), deadline=b.budget.deadline.isoformat()))
+    b.append(dict(event="health_queue_updated", run_id=b.run_id, global_state_valid=True))
+    pr = dict(number=191, node_id="pr191", body="Primary task: Refs #190", state="open",
+              merged=False, draft=False, base=dict(ref="main", sha=old),
+              head=dict(ref=branch, sha=head, repo=dict(full_name=b.repo)))
+    mutations = []
+    reads = []
+
+    def api(path, **kwargs):
+        if path == f"repos/{b.repo}/compare/{head}...{main}":
+            return dict(status="diverged", ahead_by=10, behind_by=5,
+                        base_commit=dict(sha=head), merge_base_commit=dict(sha=old))
+        if path == "graphql":
+            assert "convertPullRequestToDraft" in kwargs["payload"]["query"]
+            mutations.append(kwargs["payload"]["variables"]["pr"])
+            pr["draft"] = True
+            return {}
+        assert path == f"repos/{b.repo}/pulls/191"
+        reads.append(path)
+        if len(reads) == 2:
+            if change == "new_head":
+                pr["head"]["sha"] = "a" * 40
+            if change == "new_base":
+                pr["base"]["sha"] = main
+            if change == "new_main":
+                b.main_sha = lambda: "b" * 40
+        if change == "main_after_draft" and pr["draft"]:
+            b.main_sha = lambda: "c" * 40
+        return deepcopy(pr)
+
+    b.api = api
+    monkeypatch.setattr(cycle, "assert_trusted_checkout", lambda client: client.main_sha())
+    monkeypatch.setattr(delivery, "assert_trusted_checkout", cycle.assert_trusted_checkout)
+    task = dict(b.row, contract=contract, contract_digest=digest(contract), ci_failed=True,
+                open_pr=dict(number=191, headRefName=branch, headRefOid=head))
+    assert recovery_state(b, task, b.events(190), main, b.events(190)[-1:])
+    assert task["refresh_required"]
+    state = dict(select_tasks([task], b.policy), tasks=[task], main_sha=main, events=b.events())
+    if change == "no_refresh":
+        del task["refresh_required"]
+    lease = cycle.claim(b, b.policy, state)["claim"]
+    if change == "wrong_ancestor":
+        pr["base"]["sha"] = "d" * 40
+    elif change == "missing_proof":
+        b.api = lambda path, **kw: {} if "/compare/" in path else api(path, **kw)
+    elif change == "paused":
+        b.row["labels"].append("automation:paused")
+    elif change == "dependency":
+        b.row["blockers"] = [123]
+    elif change == "expired":
+        lease["lease_until"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    if change:
+        with pytest.raises(DevelopmentError):
+            delivery.prepare_repair(b, b.policy, 191)
+        assert mutations == (["pr191"] if change == "main_after_draft" else [])
+        return
+    for _ in range(2):
+        result = delivery.prepare_repair(b, b.policy, 191)
+        assert result["draft"] and result["base_sha"] == main and result["head_sha"] == head
+    assert mutations == ["pr191"]
+    with pytest.raises(DevelopmentError, match="主分支已变化"):
+        github_gate(b, b.policy, pr, main, head)
+
+
 def test_only_conflicting_product_waits():
     b = Board(221)
     b.api = lambda _: {"state":"open", "labels":[{"name":"robtaxi-repair"}]}
