@@ -3,8 +3,10 @@ from __future__ import annotations
 import importlib.util
 import json
 from http.client import IncompleteRead
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -103,6 +105,61 @@ def test_request_graphql_uses_gh_fallback_for_incomplete_response(monkeypatch: p
     assert gate.request_graphql("test-token", {"owner": "xiexie20211028-bot", "number": 3, "after": None})["data"]["viewer"]["login"] == "bot"
 
 
+@pytest.mark.parametrize(("status", "headers", "body", "kind"), [
+    (401, {}, "bad credentials", "authentication"),
+    (403, {}, "resource not accessible", "permission"),
+    (403, {"X-RateLimit-Remaining": "0"}, "", "rate_limit"),
+    (403, {}, "secondary rate limit", "rate_limit"),
+    (429, {}, "", "rate_limit"),
+    (503, {}, "", "service"),
+    (418, {}, "", "unknown"),
+])
+def test_gate_reports_only_safe_http_category(monkeypatch, capsys, status, headers, body, kind):
+    secret = "secret-that-must-not-appear"
+    def denied(*_args, **_kwargs):
+        raise HTTPError(gate.GRAPHQL_URL, status, secret, headers, BytesIO((body + secret).encode()))
+
+    monkeypatch.setattr(gate, "urlopen", denied)
+    monkeypatch.setenv("ROBTAXI_PROJECT_READ_TOKEN", secret)
+    monkeypatch.setattr(gate.sys, "argv", ["gate", "--phase", "postflight", "--issue", "76"])
+    assert gate.main() == 1
+    output = capsys.readouterr()
+    assert f"[project-read-error] kind={kind} status={status}" in output.err
+    assert secret not in output.err and not output.out
+
+
+@pytest.mark.parametrize(("failure", "kind"), [
+    (TimeoutError("private"), "timeout"),
+    (URLError(TimeoutError("private")), "timeout"),
+    (URLError(OSError("private")), "connection"),
+    (b'{"errors":[{"type":"RATE_LIMITED","message":"private"}]}', "rate_limit"),
+    (b'{"errors":[{"extensions":{"code":"UNAUTHENTICATED"},"message":"private"}]}', "authentication"),
+    (b'{"data":{},"errors":[{"type":"FORBIDDEN","message":"private"}]}', "permission"),
+    (b'{"errors":[{"type":"OTHER","message":"private"}]}', "unknown"),
+    (b'{"data":{"user":{"projectV2":null}}}', "missing_data"),
+    (b'{"data":{"user":{"projectV2":{"items":{"nodes":[{"content":{"number":"private"}}]}}}}}', "invalid_response"),
+    (b"private", "invalid_response"),
+])
+def test_project_query_failures_are_safe_and_fail_closed(monkeypatch, failure, kind):
+    def respond(*_args, **_kwargs):
+        if isinstance(failure, Exception):
+            raise failure
+        return BytesIO(failure)
+
+    monkeypatch.setattr(gate, "urlopen", respond)
+    with pytest.raises(gate.GovernanceError, match=f"kind={kind}") as caught:
+        gate.fetch_issue_item(_config(), 76, "private-token")
+    assert "private" not in str(caught.value)
+
+
+def test_cli_fallback_failure_omits_stderr_and_partial_data(monkeypatch):
+    result = SimpleNamespace(returncode=1, stdout='{"data":{}}', stderr="gh: private (HTTP 401)")
+    monkeypatch.setattr(gate, "run", lambda *_args, **_kwargs: result)
+    with pytest.raises(gate.GovernanceError, match="kind=authentication status=401") as caught:
+        gate.request_graphql_via_gh("private-token", b"{}")
+    assert "private" not in str(caught.value)
+
+
 def test_project_token_prefers_explicit_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ROBTAXI_PROJECT_READ_TOKEN", " explicit-token ")
     monkeypatch.setenv("GH_TOKEN", "fallback-token")
@@ -131,10 +188,10 @@ def test_project_token_uses_fixed_gh_auth_command_locally(monkeypatch: pytest.Mo
 
 def test_project_token_does_not_fallback_in_github_actions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ROBTAXI_PROJECT_READ_TOKEN", raising=False)
-    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "general-actions-token")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setattr(gate, "run", lambda *_args, **_kwargs: pytest.fail("Actions 不应读取本机 gh 登录"))
-    with pytest.raises(gate.GovernanceError, match="ROBTAXI_PROJECT_READ_TOKEN"):
+    with pytest.raises(gate.GovernanceError, match="kind=authentication"):
         gate.resolve_project_token()
 
 

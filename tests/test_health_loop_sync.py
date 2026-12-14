@@ -439,3 +439,50 @@ def test_schema_reuse_rechecks_live_tasks_permissions_and_fields_before_edits(mo
     project["id"] = "unexpected"
     with pytest.raises(SyncError, match="项目|Project"):
         client.preflight()
+
+
+def test_pony_health_keeps_counts_and_defers_engineering_close_including_legacy_plans():
+    from app.health_loop import evaluate_health_loop
+    source = "pony_news_structured"
+    key = f"source:{source}:consecutive_empty_listing"
+    record = {"engineering_issue": 190, "source_id": source, "reason_code": "consecutive_empty_listing",
+              "merged_commit": "a" * 40, "merged_commit_reachable": True, "recovery_count": 8,
+              "lifecycle": "observing", "incident_key": key}
+    previous = {"incidents": {key: record}}
+    for run, count in enumerate([6, 0, None, 1, 2], 100):
+        health = {"date_bj": "2026-12-01", "source_report": {"available": True}, "findings": [],
+                  "run": {"github_run_id": str(run), "event_name": "schedule", "commit_sha": "b" * 40}}
+        report = {"source_stats": [{"source_id": source, "status": "ok", "fetched_items": count}]}
+        previous = evaluate_health_loop(health, previous_state=previous, run_report=report,
+                                        state_origin="github_reconstructed")
+        assert previous["observations"][0]["fetched_items"] == count
+        assert previous["incidents"][key]["lifecycle"] == "observing"
+        assert all(row["action"] not in {"close", "verify"} for row in previous["changed_actions"])
+    for action in ("close", "verify"):
+        old = _recovery_action(action, recovery_count=8)
+        old.update(incident_key=key, source_id=source, reason_code="consecutive_empty_listing",
+                   engineering_issue=190)
+        old["action_fingerprint"] = action_fingerprint(old)
+        assert build_sync_plan(_decision(old), _official(record)) == []
+
+
+def test_pony_incident_during_production_observation_cannot_move_issue_before_verification():
+    from app.health_loop import evaluate_health_loop
+    source = "pony_news_structured"
+    key = f"source:{source}:consecutive_empty_listing"
+    record = {"engineering_issue": 190, "source_id": source, "reason_code": "consecutive_empty_listing",
+              "incident_key": key, "lifecycle": "observing", "project_status": "观察中", "merged_commit": "a" * 40}
+    health = {"date_bj": "2026-12-01", "source_report": {"available": True},
+              "run": {"github_run_id": "102", "event_name": "schedule", "commit_sha": "b" * 40},
+              "findings": [{"check_id": "required_source_failure_rate", "severity": "critical", "summary": "空列表",
+                            "evidence": {"failed_sources": [{"source_id": source, "reason_code": "consecutive_empty_listing"}]}}]}
+    report = {"source_stats": [{"source_id": source, "status": "silent_dead", "fetched_items": 0}]}
+    decision = evaluate_health_loop(health, previous_state=_official(record), run_report=report,
+                                    state_origin="github_reconstructed")
+    assert decision["observations"][0]["result"] == "failed"
+    assert decision["observations"][0]["fetched_items"] == 0
+    assert decision["actions"][0]["action"] == "observe"
+    assert decision["incidents"][key]["lifecycle"] == "observing"
+    old = _action("create_task", source_id=source, incident_key=key, reason_code="consecutive_empty_listing",
+                  engineering_issue=190, reopen=True)
+    assert build_sync_plan(_decision(old), _official(record)) == []

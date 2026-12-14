@@ -26,6 +26,52 @@ class GovernanceError(RuntimeError):
     """任务不满足治理规则或无法安全验证时抛出。"""
 
 
+class ProjectReadError(GovernanceError):
+    """只输出固定分类与 HTTP 状态，不把 GitHub 响应或凭据写进日志。"""
+
+    def __init__(self, kind: str, status: int | None = None):
+        http = f" status={status}" if status is not None else ""
+        super().__init__(f"[project-read-error] kind={kind}{http} 无法读取 GitHub Project")
+
+
+def _read_failure(detail: str = "", status: int | None = None) -> ProjectReadError:
+    # 详情仅用于识别 GitHub 的错误标记，不能拼入异常。
+    text = detail.lower()
+    if status == 401 or "bad credentials" in text or "unauthenticated" in text:
+        kind = "authentication"
+    elif status == 429 or "rate limit" in text or "rate_limited" in text:
+        kind = "rate_limit"
+    elif status == 403 or "forbidden" in text or "insufficient_scopes" in text or "resource not accessible" in text:
+        kind = "permission"
+    elif status in (408, 504) or "timeout" in text or "timed out" in text:
+        kind = "timeout"
+    elif status is not None and 500 <= status < 600:
+        kind = "service"
+    else:
+        kind = "unknown"
+    return ProjectReadError(kind, status)
+
+
+def _graphql_payload(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ProjectReadError("invalid_response")
+    errors = payload.get("errors")
+    if errors:
+        if not isinstance(errors, list) or not all(isinstance(error, dict) for error in errors):
+            raise ProjectReadError("invalid_response")
+        signals = []
+        for error in errors:
+            signals.extend((str(error.get("type", "")), str(error.get("message", ""))))
+            extensions = error.get("extensions")
+            if isinstance(extensions, dict):
+                signals.append(str(extensions.get("code", "")))
+        details = " ".join(signals)
+        raise _read_failure(details)
+    if not isinstance(payload.get("data"), dict):
+        raise ProjectReadError("missing_data")
+    return payload
+
+
 def _clean_token(value: str | None) -> str:
     token = str(value or "").strip()
     if not token or any(character.isspace() for character in token):
@@ -36,14 +82,16 @@ def _clean_token(value: str | None) -> str:
 def resolve_project_token() -> str:
     """优先使用显式只读 Token；本机无人值守运行可回退到现有 gh 登录。"""
     token = _clean_token(os.environ.get("ROBTAXI_PROJECT_READ_TOKEN"))
-    if not token:
-        token = _clean_token(os.environ.get("GH_TOKEN"))
     if token:
         return token
 
     # GitHub Actions 必须继续使用仓库配置的专用 Secret，不能静默借用其他凭据。
     if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
-        raise GovernanceError("缺少 ROBTAXI_PROJECT_READ_TOKEN；为避免绕过门禁，已停止校验")
+        raise ProjectReadError("authentication")
+
+    token = _clean_token(os.environ.get("GH_TOKEN"))
+    if token:
+        return token
 
     gh_env = {
         "HOME": os.environ.get("HOME", ""),
@@ -111,6 +159,7 @@ query($owner: String!, $number: Int!, $after: String) {
       items(first: __PROJECT_PAGE_SIZE__, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          id isArchived
           fieldValues(first: 30) {
             nodes {
               ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } }
@@ -120,7 +169,7 @@ query($owner: String!, $number: Int!, $after: String) {
           }
           content {
             ... on Issue {
-              number url title body state
+              number url title body state author { login } createdAt
               repository { nameWithOwner }
               assignees(first: 10) { totalCount }
               labels(first: 100) { nodes { name } }
@@ -135,8 +184,8 @@ query($owner: String!, $number: Int!, $after: String) {
 """.replace("__PROJECT_PAGE_SIZE__", str(PROJECT_PAGE_SIZE))
 
 
-def request_graphql(token: str, variables: dict[str, Any]) -> dict[str, Any]:
-    body = json.dumps({"query": _graphql_query(), "variables": variables}).encode("utf-8")
+def request_graphql(token: str, variables: dict[str, Any], *, query: str | None = None) -> dict[str, Any]:
+    body = json.dumps({"query": query or _graphql_query(), "variables": variables}).encode("utf-8")
     request = Request(
         GRAPHQL_URL,
         data=body,
@@ -153,11 +202,29 @@ def request_graphql(token: str, variables: dict[str, Any]) -> dict[str, Any]:
             payload = json.loads(response.read().decode("utf-8"))
     except IncompleteRead:
         return request_graphql_via_gh(token, body)
-    except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise GovernanceError("无法读取 GitHub Project；为避免绕过门禁，已停止校验") from exc
-    if not isinstance(payload, dict) or payload.get("errors"):
-        raise GovernanceError("GitHub Project 查询失败；为避免绕过门禁，已停止校验")
-    return payload
+    except HTTPError as exc:
+        detail = ""
+        if exc.code == 403:
+            headers = exc.headers or {}
+            if headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After"):
+                detail = "rate limit"
+            else:
+                # 次级限流也可能只在错误消息中标明。仅在内存匹配，限制读取大小。
+                try:
+                    detail = exc.read(4096).decode("utf-8", "replace")
+                except (OSError, IncompleteRead):
+                    pass
+        raise _read_failure(detail, exc.code) from None
+    except TimeoutError:
+        raise ProjectReadError("timeout") from None
+    except URLError as exc:
+        kind = "timeout" if isinstance(exc.reason, TimeoutError) else "connection"
+        raise ProjectReadError(kind) from None
+    except OSError:
+        raise ProjectReadError("connection") from None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ProjectReadError("invalid_response") from None
+    return _graphql_payload(payload)
 
 
 def request_graphql_via_gh(token: str, body: bytes) -> dict[str, Any]:
@@ -172,12 +239,18 @@ def request_graphql_via_gh(token: str, body: bytes) -> dict[str, Any]:
             check=False,
             env={"PATH": os.environ.get("PATH", ""), "GH_TOKEN": token, "NO_COLOR": "1"},
         )
-        payload = json.loads(result.stdout) if result.returncode == 0 else None
-    except (OSError, TimeoutExpired, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise GovernanceError("无法读取 GitHub Project；为避免绕过门禁，已停止校验") from exc
-    if not isinstance(payload, dict) or payload.get("errors"):
-        raise GovernanceError("GitHub Project 查询失败；为避免绕过门禁，已停止校验")
-    return payload
+        if result.returncode:
+            detail = result.stderr or ""
+            match = re.search(r"\bHTTP\s+([45]\d\d)\b", detail, re.IGNORECASE)
+            raise _read_failure(detail, int(match[1]) if match else None)
+        payload = json.loads(result.stdout)
+    except TimeoutExpired:
+        raise ProjectReadError("timeout") from None
+    except OSError:
+        raise ProjectReadError("unknown") from None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ProjectReadError("invalid_response") from None
+    return _graphql_payload(payload)
 
 
 def fetch_issue_item(config: dict[str, Any], issue_number: int, token: str) -> dict[str, Any]:
@@ -187,23 +260,29 @@ def fetch_issue_item(config: dict[str, Any], issue_number: int, token: str) -> d
             token,
             {"owner": str(config["project_owner"]), "number": int(config["project_number"]), "after": after},
         )
-        project = (((response.get("data") or {}).get("user") or {}).get("projectV2") or {})
+        user = response["data"].get("user")
+        project = user.get("projectV2") if isinstance(user, dict) else None
         items = project.get("items") if isinstance(project, dict) else None
         if not isinstance(items, dict):
-            raise GovernanceError("目标 Project 不存在或无权读取")
+            raise ProjectReadError("missing_data")
         nodes = items.get("nodes")
         if not isinstance(nodes, list):
-            raise GovernanceError("GitHub Project 返回了无效项目列表")
+            raise ProjectReadError("invalid_response")
         for item in nodes:
             content = item.get("content") if isinstance(item, dict) else None
-            if isinstance(content, dict) and int(content.get("number", -1)) == issue_number:
+            # 对非 Issue 类型的 GraphQL 节点无 number；异常值不能流入异常堆栈。
+            if isinstance(content, dict) and "number" in content and type(content["number"]) is not int:
+                raise ProjectReadError("invalid_response")
+            if isinstance(content, dict) and content.get("number") == issue_number and not item.get("isArchived"):
                 return item
         page = items.get("pageInfo")
-        if not isinstance(page, dict) or not page.get("hasNextPage"):
+        if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
+            raise ProjectReadError("missing_data")
+        if not page["hasNextPage"]:
             break
         after = str(page.get("endCursor") or "")
         if not after:
-            raise GovernanceError("Project 分页游标缺失；为避免漏检，已停止校验")
+            raise ProjectReadError("missing_data")
     raise GovernanceError(f"Issue #{issue_number} 未加入 Robotaxi Digest 产品研发总盘")
 
 
@@ -268,6 +347,8 @@ def validate_item(
     }
     if issue_labels.intersection(set(config.get("health_issue_labels", []))):
         raise GovernanceError("自动 Health Issue 不能直接作为工程 PR 的主任务")
+    if item.get("incident_key") and issue_labels.intersection({"automation:paused", "automation:human"}):
+        raise GovernanceError("修复任务已暂停或待人工处理")
     blockers = (content.get("blockedBy") or {}).get("nodes", [])
     if any(isinstance(blocker, dict) and str(blocker.get("state", "")).upper() == "OPEN" for blocker in blockers):
         raise GovernanceError("主任务存在开放的 Blocked by 依赖")
@@ -326,6 +407,32 @@ def event_pr_context(path: Path) -> tuple[int, bool, set[str]]:
         raise GovernanceError("无法从 GitHub event 读取 PR 主任务") from exc
 
 
+def task_item(config: dict, number: int) -> dict:
+    """先用仓库权限识别故障单。普通任务继续使用专用总盘凭据。"""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app import development_faults as faults
+    from app.development_policy import DevelopmentError
+    from app.development_runtime import GitHub
+    client = GitHub(load_config(ROOT / ".github/robtaxi-autonomy.json"))
+    if client.repo != config.get("repository"):
+        raise GovernanceError("治理仓库与执行仓库不一致")
+    owner, name = client.repo.split("/")
+    token = _clean_token(os.environ.get("GH_TOKEN")) or resolve_project_token()
+    payload = request_graphql(token, {"owner": owner, "name": name, "number": number},
+                              query=faults.REPOSITORY_ISSUE)
+    try:
+        issue = faults.verified_issue(client, number, payload)
+        if faults.REPAIR_LABEL in faults.labels(issue):
+            return faults.fault_item(client, issue)
+    except DevelopmentError as exc:
+        raise GovernanceError(str(exc)) from exc
+    token = resolve_project_token()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        os.environ["GH_TOKEN"] = token
+    return fetch_issue_item(config, number, token)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="只读校验 Robotaxi Digest 研发任务轻量治理规则")
     parser.add_argument("--issue", default="", help="Issue 编号或 URL；PR 阶段可从 --event 推导")
@@ -347,8 +454,7 @@ def main() -> int:
             issue_number = event_number
         if not issue_number:
             raise GovernanceError("必须提供 --issue，或为 PR 阶段提供 --event")
-        token = resolve_project_token()
-        item = fetch_issue_item(config, issue_number, token)
+        item = task_item(config, issue_number)
         if args.phase == "pr" and args.event and not is_draft:
             event = json.loads(Path(args.event).read_text())
             pr = event.get("pull_request", {})
@@ -379,6 +485,9 @@ def main() -> int:
     except GovernanceError as exc:
         print(f"[project-task-gate] FAIL: {exc}", file=sys.stderr)
         return 1
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"fault={'true' if item.get('incident_key') else 'false'}\n")
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

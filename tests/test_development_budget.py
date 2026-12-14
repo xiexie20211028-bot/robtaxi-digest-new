@@ -449,3 +449,21 @@ def test_unique_legacy_sha_parent_is_resumable_but_late_or_ambiguous_proof_is_no
     for bad in ([old, repair, failure_a, failure_b], [ambiguous, *rows]):
         with pytest.raises(DevelopmentError):
             superseded_deliveries(bad, 58, production)
+
+
+def test_review_rejection_release_requires_the_current_lease_version_and_contract():
+    client = Client()
+    now = datetime.now(timezone.utc)
+    claim = {"event": "task_claimed", "issue": 1, "run_id": client.run_id, "key": "current-review",
+             "action": "review", "lease_until": (now + timedelta(minutes=20)).isoformat()}
+    client.control.append(claim)
+    state = {"main_sha": "base", "tasks": [{"number": 1, "open_pr": {"headRefOid": "head"}, "contract_digest": "plan"}]}
+    review = {"event": "review", "key": "review-request", "producer": "codex-scheduled", "verdict": "changes_requested",
+              "claim_key": claim["key"], "head_sha": "head", "base_sha": "base", "contract_digest": "plan"}
+    for key in ("claim_key", "head_sha", "base_sha", "contract_digest", "producer", "verdict"):
+        client.history[1] = [{**review, key: "incorrect"}]
+        with pytest.raises(DevelopmentError, match="缺少"):
+            release_task(client, client.policy, state, 1, "changes_requested")
+    client.history[1] = [review]
+    assert release_task(client, client.policy, state, 1, "changes_requested")["evidence_key"] == "review-request"
+    assert active_claim(client.control, 1, now) is None

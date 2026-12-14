@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from zoneinfo import ZoneInfo
 
+from .health_evidence import FETCH_COUNT_SOURCES
+
 BJ = ZoneInfo("Asia/Shanghai")
 SCHEMA = "robtaxi-execution-v1"
 RISK_LEVELS = ("Low", "Medium", "High")
@@ -123,6 +125,8 @@ def validate_contract(contract: dict, issue: int | None = None) -> None:
     production = contract.get("production", {})
     require(production.get("kind") in {"none", "source", "task"}, "缺少生产验收方式")
     require(isinstance(production.get("checks"), list) and bool(production["checks"]), "缺少生产验证/免观察理由")
+    if "required_runs" in production:
+        require(type(production["required_runs"]) is int and production["required_runs"] >= 1, "连续生产次数无效")
     if production["kind"] == "source":
         require(bool(production.get("source_id")), "源恢复必须指定 source_id")
 
@@ -149,6 +153,33 @@ def classify_change(contract: dict, paths: list[str], policy: dict, *, project_r
     return effective_risk(contract["risk"], project_risk, paths, policy, priority=priority, route=route)
 
 
+def task_exclusion_reason(task: dict, policy: dict) -> str | None:
+    """基础排除规则供派工和云端恢复预检查共用。"""
+    if policy.get("schema_version") == "robtaxi-autonomy-policy-v3":
+        if task.get("blocked_reason"):
+            return task["blocked_reason"]
+        if task.get("repair_attempts", 0) >= policy["max_repair_attempts"]:
+            return "实际修复次数耗尽，需新证据复核"
+    if task.get("state") != "OPEN":
+        return "任务已关闭"
+    if task.get("type") == "Epic":
+        return "Epic不是可执行工程任务"
+    if task.get("status") in {"观察中", "已完成", "已取消"}:
+        return "处于观察或结束阶段"
+    held = {policy["labels"]["paused"], policy["labels"]["human"], "robtaxi-health", "health-alert"}
+    if held.intersection(task.get("labels", [])):
+        return "暂停、人工保留或事故证据"
+    if task.get("blockers"):
+        return "存在未完成依赖"
+    if task.get("assignees", 1) == 0:
+        return "缺少负责人"
+    if task.get("acceptance_clear") is False:
+        return "缺少明确验收标准"
+    if task.get("awaiting_production") and not task.get("delivery_recovery"):
+        return task.get("exclusion_reason") or "已交付，等待生产验收"
+    return task.get("exclusion_reason")
+
+
 def select_tasks(tasks: list[dict], policy: dict) -> dict:
     candidates, planning, reviews, deliveries, excluded = [], [], [], [], []
     flexible = policy.get("schema_version") == "robtaxi-autonomy-policy-v3"
@@ -157,33 +188,14 @@ def select_tasks(tasks: list[dict], policy: dict) -> dict:
         tasks = [task for task in tasks if task.get("number") == policy.get("pilot_issue")]
     target_order = {"本周": 0, "下周": 1, "本月": 2, "未来": 3, "持续": 4}
     for task in tasks:
-        labels = set(task.get("labels", []))
-        reason = task.get("exclusion_reason")
-        if task.get("state") != "OPEN": reason = "任务已关闭"
-        elif task.get("type") == "Epic": reason = "Epic不是可执行工程任务"
-        elif task.get("status") in {"观察中", "已完成", "已取消"}: reason = "处于观察或结束阶段"
-        elif labels.intersection({policy["labels"]["paused"], policy["labels"]["human"], "robtaxi-health", "health-alert"}): reason = "暂停、人工保留或事故证据"
-        elif task.get("blockers"): reason = "存在未完成依赖"
-        elif task.get("assignees", 1) == 0: reason = "缺少负责人"
-        elif task.get("acceptance_clear") is False: reason = "缺少明确验收标准"
-        elif task.get("awaiting_production") and not task.get("delivery_recovery"): reason = reason or "已交付，等待生产验收"
-        if flexible and task.get("repair_attempts", 0) >= policy["max_repair_attempts"]:
-            reason = "实际修复次数耗尽，需新证据复核"
-        if flexible and task.get("blocked_reason"):
-            reason = task["blocked_reason"]
+        reason = task_exclusion_reason(task, policy)
         if reason:
             excluded.append({"issue": task["number"], "reason": reason})
-            continue
-        if task.get("state") != "OPEN" or task.get("type") == "Epic" or task.get("status") in {"观察中", "已完成", "已取消"} or labels.intersection({policy["labels"]["paused"], policy["labels"]["human"], "robtaxi-health", "health-alert"}):
-            continue
-        if task.get("blockers") or task.get("acceptance_clear") is False or task.get("assignees", 1) == 0:
-            continue
-        if task.get("awaiting_production") and not task.get("delivery_recovery"):
             continue
         if task.get("stale") or task.get("repair_attempts", 0) >= policy["max_repair_attempts"]:
             planning.append(task)
             continue
-        if task.get("changes_requested") or task.get("ci_failed"):
+        if any(task.get(k) for k in ("changes_requested", "ci_failed", "refresh_required", "retest_required")):
             candidates.append(task)
             continue
         if task.get("review_needed"):
@@ -262,24 +274,44 @@ def production_status(contract: dict, merge_sha: str, runs: list[dict]) -> str:
     """输入须由 GitHub/正常生产产物适配器验证；不能接受模型自行勾选。"""
     if not merge_sha:
         return "awaiting_merge"
+    count_source = FETCH_COUNT_SOURCES.get(contract.get("issue"))
+    if count_source and (contract["production"]["kind"] != "source" or contract["production"].get("source_id") != count_source):
+        return "observing"
     if contract["production"]["kind"] == "none":
         return "complete"
-    seen, successes = set(), 0
-    for run in sorted(runs, key=lambda row: timestamp(row["created_at"])):
-        if run["id"] in seen:
+    # GitHub 的同一 run 重跑会更换 attempt；只采用最新一次产物。
+    latest = {}
+    for run in runs:
+        previous = latest.get(run["id"])
+        if previous is None or run.get("attempt", 0) > previous.get("attempt", 0):
+            latest[run["id"]] = run
+    successes = 0
+    for run in sorted(latest.values(), key=lambda row: timestamp(row["created_at"])):
+        if run.get("event") != "schedule":
             continue
-        seen.add(run["id"])
-        if run.get("event") != "schedule" or not run.get("contains_merge"):
+        if not run.get("contains_merge"):
+            if contract["production"]["kind"] == "source":
+                successes = 0
             continue
         source = contract["production"].get("source_id")
         if not run.get("artifacts_complete") or (source and source not in run.get("sources_executed", [])):
             successes = 0
             continue
-        if not run.get("acceptance_passed"):
+        if count_source:
+            count = run.get("fetched_items")
+            if type(count) is not int or count < 0:
+                successes = 0
+                continue
+            if count == 0:
+                return "requeue"
+        if run.get("acceptance_passed") is not True:
             return "requeue"
         successes += 1
     from .health_history import required_recovery_runs
-    required = required_recovery_runs(contract.get("issue"), minimum=int(contract["production"].get("required_runs", 2))) if contract["production"]["kind"] == "source" else 1
+    if contract["production"]["kind"] == "source":
+        required = required_recovery_runs(contract.get("issue"), minimum=int(contract["production"].get("required_runs", 2)))
+    else:
+        required = max(1, int(contract["production"].get("required_runs", 1)))
     return "complete" if successes >= required else "observing"
 
 

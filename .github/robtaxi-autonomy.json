@@ -6,6 +6,8 @@
   "project_owner": "xiexie20211028-bot",
   "project_number": 3,
   "control_issue": 100,
+  "split_dispatch": true,
+  "product_intake_after": 210,
   "trusted_actors": ["xiexie20211028-bot"],
   "monthly_extra_fen": 10000,
   "paid_channels_enabled": false,
@@ -50,6 +52,8 @@
     "paused": "automation:paused"
   },
   "protected_paths": [
+    "scripts/migrate_faults.py", "app/health_loop*.py", "app/health_issue.py",
+    "app/self_check.py", "app/health_evidence.py", "app/health_history.py",
     ".github/**", ".agents/**", ".codex/**", "AGENTS.md", "CLAUDE.md",
     "app/development_*.py", "scripts/development_*.py", "scripts/validate_*.py",
     "scripts/replay_*.py", "tests/fixtures/golden*", "tests/fixtures/golden*/**",

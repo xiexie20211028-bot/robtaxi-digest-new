@@ -151,3 +151,68 @@ def test_failed_ci_records_repair_without_merge():
     assert client.history[-1]["reason"] == "ci_failed"
     assert client.history[-1]["changed"] is False
     assert client.commands == []
+    failure = client.history[-1]
+    assert failure["pr"] == 116 and failure["claim_key"] == "task:today:69"
+    assert {(c["name"], c["id"]) for c in failure["failed_checks"]} == {("validate", 1), ("project-task-gate", 2)}
+
+
+def test_check_retry_ignores_old_gate_without_reclassifying_it_as_a_code_failure():
+    client = Server()
+    lease = next(e for e in client.control if e["event"] == "task_claimed")
+    policy = {**client.policy, "ci_wait_seconds": 1}
+    assert not wait_for_ci(client, policy, client.pr, 69, lease, previous_gate_id=2)
+    assert client.history[-1]["stage"] == "waiting_ci" and client.history[-1]["claim_key"] == lease["key"]
+    assert not any(e["event"] == "run_failed" for e in client.history)
+
+
+@pytest.mark.parametrize("state,expected", [("recovered", ["merge"]), ("retry", ["ready", "merge"]),
+                                            ("pending", []), ("blocked", []), ("lost", [])])
+def test_existing_pr_recovery_rechecks_cloud_gate_before_merge(monkeypatch, state, expected):
+    from app import development_project_gate as cloud
+    client = Server()
+    client.pr["draft"] = False
+    client.history += [{"event": "run_failed", "reason": "ci_failed", "key": "ci-failure", "head_sha": "b" * 40}]
+    base = "a" * 40
+    monkeypatch.setattr("scripts.development_delivery.assert_trusted_checkout", lambda c: base)
+    monkeypatch.setattr("scripts.development_delivery.run", lambda *a, **kw: "")
+    monkeypatch.setattr("scripts.development_delivery.set_status", lambda *a: None)
+    monkeypatch.setattr("scripts.development_delivery.github_gate",
+                        lambda *a: {"issue": 69, "production": {"kind": "task"}, "contract_digest": "contract",
+                                    "paths": ["app/report.py"]})
+    checks, starts = [], []
+    def recovery(*args):
+        checks.append(args)
+        current = state if len(checks) == 1 else "recovered"
+        if state == "lost":
+            current = "recovered" if len(checks) == 1 else "blocked"
+        return {"state": current, "covered_failure_keys": ["ci-failure"],
+                "blocker_job_id": 1, "action": "refresh_ready" if state == "retry" else None}
+    def retry(*args):
+        starts.append(args)
+        client.pr["draft"] = True
+    monkeypatch.setattr(cloud, "project_gate_recovery", recovery)
+    monkeypatch.setattr(cloud, "retry_project_gate", retry)
+    monkeypatch.setattr(cloud, "is_ready_gate_check", lambda *a: True)
+    if state in {"blocked", "lost"}:
+        with pytest.raises(DevelopmentError, match="缺少对应恢复证据" if state == "blocked" else "尚无当前版本"):
+            merge(client, client.policy, 116)
+    else:
+        result = merge(client, client.policy, 116)
+        assert result["event"] == ("checkpoint" if state == "pending" else "delivery")
+    assert [cmd for _, cmd in client.commands] == expected
+    assert len(starts) == (state == "retry")
+    assert len(checks) == (2 if expected or state == "lost" else 1)
+
+
+def test_draft_conversion_green_cannot_complete_ready_gate(monkeypatch):
+    client = Server()
+    policy = {**client.policy, "ci_wait_seconds": 1}
+    calls = []
+    def converted_to_draft(client, row, number, head, main):
+        calls.append((number, head, main))
+        return False
+    monkeypatch.setattr("app.development_project_gate.is_ready_gate_check", converted_to_draft)
+    lease = next(e for e in client.control if e["event"] == "task_claimed")
+    assert not wait_for_ci(client, policy, client.pr, 69, lease, only_ready_gate=True, base_sha="a" * 40)
+    assert calls == [(116, "b" * 40, "a" * 40)]
+    assert client.history[-1]["stage"] == "waiting_ci" and client.commands == []
