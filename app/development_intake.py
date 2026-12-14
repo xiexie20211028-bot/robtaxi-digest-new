@@ -71,6 +71,8 @@ def prepare_product(client, number, payload):
             client.append({"event": "intake_hold", "key": key, "issue": number,
                            "run_id": client.run_id, "reason": reason,
                            "at": datetime.now(timezone.utc).isoformat()}, number)
+        if task["status"] in {None, "Inbox"}:
+            client.set_project_status(number, "待办")
         client.label(number, "human")
         return {"issue": number, "held": reason}
     # 编号、归属、负责人和状态均来自真实总盘与策略，不采信输入文件中的身份。
@@ -114,7 +116,7 @@ def prepare_product(client, number, payload):
         client.gh("issue", "edit", str(number), "--repo", client.repo, "--add-assignee", owner)
     if body != (task.get("body") or ""):
         client.gh("issue", "edit", str(number), "--repo", client.repo, "--body-file", "-", stdin=body)
-    if task["status"] is None:
+    if task["status"] in {None, "Inbox"}:
         client.set_project_status(number, "待办")
     confirmed = next((t for t in client.tasks() if t["number"] == number), None)
     require(confirmed and not incomplete(confirmed), "需求资料尚未全部写入，等待重新核对")

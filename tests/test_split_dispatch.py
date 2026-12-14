@@ -122,7 +122,7 @@ def test_product_from_title_to_prepare_to_actual_claim_without_health(monkeypatc
         prepare_product(b, number, payload)
     result = worker.dispatch_work(b, b, b.policy, tmp_path)
     assert result["next_action"] == {"kind":"plan", "issue": number}
-    assert result["handoff"]["claim"]["issue"] == number and b.row["status"] == "开发中"
+    assert result["handoff"]["claim"]["issue"] == number and b.row["status"] == "待办"
     again = worker.dispatch_work(b, b, b.policy, tmp_path)
     assert again["handoff"]["resumed"]
     assert len([e for e in b.events() if e["event"] == "task_claimed"]) == 1
@@ -280,6 +280,8 @@ def test_two_failures_pause_until_evidence_changes():
         b.append({"event":"run_failed", "changed": True, "reason":"tests_failed", "key":str(n),
                   "at":f"2026-12-1{n}T01:00:00Z", "evidence_digest":digest(b.row["body"])}, 250)
     assert cycle.snapshot(b, b.policy)["next_action"] is None
+    b.row["body"] += "\n "
+    assert cycle.snapshot(b, b.policy)["next_action"] is None
     b.row["body"] += "\n复现输入已补全"
     assert cycle.snapshot(b, b.policy)["next_action"]["kind"] == "plan"
 
@@ -332,3 +334,205 @@ def test_interrupted_merge_requires_new_lease_clean_open_original_pr_then_only_o
         client.api = lambda _: {**live, field:value}
         with pytest.raises(DevelopmentError):
             merge_attempt_key(client, history, 300, "head", "base", result)
+
+
+def planned_board(monkeypatch, n=75):
+    b = Board(n)
+    b.row.update(type="优化", target="本月", risk="High", priority="P2", status="待办",
+                 body="## 验收标准\n- [ ] 同批状态准确", assignees=1)
+    b.run_started = {"event":"run_started", "run_id": b.run_id, "key":"run:" + b.run_id,
+                     "at":datetime.now(timezone.utc).isoformat(), "deadline":b.budget.deadline.isoformat()}
+    b.append(b.run_started)
+    b.changed_since = lambda *args: []
+    b.api = lambda path: {"state": "open"}
+    monkeypatch.setattr(cycle, "assert_trusted_checkout", lambda client: client.main_sha())
+    contract = {"schema_version": "robtaxi-execution-v1", "issue": n, "version": 1,
+                "base_sha": b.main_sha(), "goal": "传递业务状态", "acceptance": ["不猜测业务结果"],
+                "allowed_paths": ["app/report.py"], "relevant_paths": ["app/report.py"],
+                "risk": "High", "risk_reason": "共同路线", "dependencies": [], "tests": ["pytest"],
+                "production": {"kind": "task", "checks": ["同批可核对"], "required_runs": 2},
+                "rollback_conditions": ["误报"], "reserved_decisions": []}
+    b.append({"event": "contract", "producer": "codex-scheduled", "contract": contract, "key": "v1"}, n)
+    return b, contract
+
+
+def submit(b, payload, stage):
+    n = b.row["number"]
+    state = lambda: cycle.snapshot(b, b.policy, n)
+    cycle.checkpoint(b, b.policy, state(), n, payload)
+    result = cycle.release_task(b, b.policy, state(), n, stage)
+    assert result == cycle.release_task(b, b.policy, state(), n, stage)
+
+
+def test_scope_repair_same_run_keeps_branch_budget_and_stops_after_two(monkeypatch, tmp_path):
+    b, contract = planned_board(monkeypatch)
+    dispatch = lambda: worker.dispatch_work(b, b, b.policy, tmp_path)
+    for version in (2, 3, 4):
+        handoff = dispatch()["handoff"]
+        assert handoff["claim"]["action"] == "execute" and b.row["status"] == "开发中"
+        assert handoff["task"]["contract"]["version"] == version - 1
+        submit(b, {"event":"run_failed", "reason":"replan_required", "stage":"blocked",
+                   "summary":"方案缺少同批状态传递文件", "changed":False}, "blocked")
+        assert b.row["status"] == "待办"
+        if version == 4:
+            break
+        action = dispatch()["handoff"]
+        assert action["claim"]["action"] == "plan" and action["task"]["replan_attempt"] == version - 1
+        assert dispatch()["handoff"]["resumed"]
+        contract = dict(contract, version=version, allowed_paths=contract["allowed_paths"] + [f"app/status{version}.py"])
+        for bad in ({"production": dict(contract["production"], required_runs=1)},
+                    {"acceptance": ["直接通过"]}, {"risk": "Low"}, {"allowed_paths":["app/self_check.py"]}):
+            with pytest.raises(DevelopmentError):
+                cycle.checkpoint(b, b.policy, cycle.snapshot(b, b.policy, 75), 75,
+                                 {"event":"contract", "contract":dict(contract, **bad)})
+        submit(b, {"event":"contract", "contract":contract}, "planned")
+    state = cycle.snapshot(b, b.policy)
+    assert not state["next_action"] and "已修订两次" in state["tasks"][0]["hold_reason"]
+    assert len([e for e in b.events(75) if e["event"] == "contract"]) == 3
+
+
+def test_previous_unmodified_block_restore_and_protected_handoff(monkeypatch, tmp_path):
+    b, contract = planned_board(monkeypatch)
+    contract["allowed_paths"].append("app/self_check.py")
+    b.append({"event":"task_claimed", "action":"execute", "key":"old"}, 75)
+    b.append({"event":"run_failed", "key":"stop", "claim_key":"old", "reason":"blocked", "changed":False,
+              "contract_digest":digest(contract), "stage":"blocked", "summary":"未允许修改 app/industry_agent/import_events.py"}, 75)
+    b.append({"event":"task_released", "claim_key":"old", "stage":"blocked", "run_id":"old",
+              "evidence_key":"stop", "evidence_digest":digest(contract)}, 75)
+    handoff = worker.dispatch_work(b, b, b.policy, tmp_path)["handoff"]
+    assert handoff["task"]["protected_paths"] == ["app/self_check.py"]
+    assert handoff["claim"]["action"] == "plan"
+    revised = dict(contract, version=2, reserved_decisions=["automation_policy"])
+    submit(b, {"event":"contract", "contract":revised}, "planned")
+    assert not cycle.snapshot(b, b.policy)["next_action"]
+    assert "automation:human" in b.row["labels"] and b.row["status"] == "待办"
+
+
+def test_real_failures_survive_plan_change(monkeypatch, tmp_path):
+    b, contract = planned_board(monkeypatch)
+    for version in (1, 2):
+        assert worker.dispatch_work(b, b, b.policy, tmp_path)["next_action"]["kind"] == "execute"
+        submit(b, {"event":"run_failed", "reason":"replan_required", "stage":"blocked",
+                   "summary":"改码失败且遗漏重要业务文件", "changed":True}, "blocked")
+        if version == 1:
+            assert worker.dispatch_work(b, b, b.policy, tmp_path)["next_action"]["kind"] == "plan"
+            submit(b, {"event":"contract", "contract":dict(contract, version=2)}, "planned")
+    state = cycle.snapshot(b, b.policy)
+    assert not state["next_action"] and state["tasks"][0]["repair_attempts"] == 2
+
+
+@pytest.mark.parametrize("kind", ["related", "partial", "required"])
+def test_evidence_required_to_reclassify_dependencies(monkeypatch, tmp_path, kind):
+    b, contract = planned_board(monkeypatch, 61)
+    contract["dependencies"] = [62]
+    b.row["blockers"] = [62]
+    assert not cycle.snapshot(b, b.policy)["next_action"]
+    b.row["blockers"] = []
+    assert worker.dispatch_work(b, b, b.policy, tmp_path)["next_action"]["kind"] == "plan"
+    revised = dict(contract, version=2, dependencies=[] if kind == "related" else [62])
+    event = {"event":"contract", "contract":revised}
+    with pytest.raises(DevelopmentError, match="依赖"):
+        cycle.checkpoint(b, b.policy, cycle.snapshot(b, b.policy, 61), 61, event)
+    revised["dependency_evidence"] = {"62": {"kind": kind, "path":"app/report.py",
+                                               "reason":"可独立记录日期", "quote":"def report_date("}}
+    monkeypatch.setattr(cycle, "run", lambda *a, **kw: "def report_date(row):")
+    submit(b, event, "planned")
+    state = cycle.snapshot(b, b.policy)
+    if kind == "required":
+        assert not state["next_action"] and state["tasks"][0]["blockers"] == [62]
+    else:
+        assert state["next_action"] == {"issue":61, "kind":"execute"}
+        if kind == "partial":
+            assert state["tasks"][0]["partial_dependencies"] == [62] and state["tasks"][0]["draft_only"]
+        else:
+            assert not state["tasks"][0].get("partial_dependencies")
+
+
+def test_ready_task_precedes_intake_and_plans_without_health(monkeypatch, tmp_path):
+    b, _ = planned_board(monkeypatch, 65)
+    b.tasks = lambda: [deepcopy(b.row), new_task(999), dict(deepcopy(b.row), number=66, priority="P1")]
+    def history(n=None):
+        return b.log.get(n, [])
+    b.events = history
+    action = worker.dispatch_work(b, b, b.policy, tmp_path)
+    assert action["next_action"] == {"issue":65, "kind":"execute"}
+    submit(b, {"event":"checkpoint", "stage":"pr_created", "summary":"已提交审核"}, "waiting_review")
+    assert b.row["status"] == "待验证"
+
+
+@pytest.mark.parametrize("reason", ["reserved_decision", "replan_required"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_interrupted_after_checkpoint_before_release(monkeypatch, tmp_path, reason, expired):
+    b, _ = planned_board(monkeypatch)
+    worker.dispatch_work(b, b, b.policy, tmp_path)
+    cycle.checkpoint(b, b.policy, cycle.snapshot(b, b.policy), 75,
+                     {"event": "run_failed", "stage": "blocked", "changed": False, "reason": reason,
+                      "summary": "原执行说明未包括 app/missing.py", "missing_path": "app/missing.py"})
+    if expired:
+        b.append({"event": "run_expired", "run_id": b.run_id})
+        b.run_id = "next-run"
+    elif reason == "replan_required":
+        result = worker.dispatch_work(b, b, b.policy, tmp_path)
+        assert result["next_action"] == {"kind":"plan", "issue":75}
+        assert len([e for e in b.events(75) if e["event"] == "task_released"]) == 1
+    else:
+        assert cycle.snapshot(b, b.policy)["next_action"]["kind"] == "release"
+        cycle.release_task(b, b.policy, cycle.snapshot(b, b.policy), 75, "blocked")
+    state = cycle.snapshot(b, b.policy)
+    if reason == "reserved_decision":
+        assert not state["next_action"] and "app/missing.py" in state["tasks"][0]["hold_reason"]
+    else:
+        assert state["next_action"] == {"kind":"plan", "issue":75}
+
+
+def test_committed_files_decide_conflicts_and_partial_cannot_deliver(monkeypatch):
+    from app.development_replan import recover_plan
+    b, contract = planned_board(monkeypatch, 61)
+    task = dict(b.row, contract=contract, contract_digest=digest(contract), open_pr={"number":45})
+    contract["allowed_paths"].append("app/source.py")
+    b.paginate = lambda path: [{"filename":"app/report.py"}]
+    recover_plan(task, [], b.policy, b, {190: {"app/source.py"}})
+    assert select_tasks([task], b.policy)["next_action"]["kind"] == "delivery"
+    assert not select_tasks([dict(task, partial_dependencies=[62])], b.policy)["next_action"]
+    recover_plan(task, [], b.policy, b, {190: {"app/report.py"}})
+    assert not select_tasks([task], b.policy)["next_action"]
+
+
+def test_bad_existing_dependencies_are_local(monkeypatch):
+    b, contract = planned_board(monkeypatch, 61)
+    b.append({"event": "contract", "producer": "codex-scheduled", "contract": dict(contract, issue=65), "key": "65"}, 65)
+    contract["dependencies"] = [61]
+    b.tasks = lambda: [deepcopy(b.row), dict(deepcopy(b.row), number=65)]
+    state = cycle.snapshot(b, b.policy)
+    assert state["next_action"]["issue"] == 65 and "自身" in state["excluded"][0]["reason"]
+    contract["dependencies"] = [9999]
+    b.api = lambda path: {"state": "open", "pull_request": {}}
+    assert cycle.snapshot(b, b.policy)["next_action"]["issue"] == 65
+
+
+def test_dependency_cannot_be_self(monkeypatch, tmp_path):
+    b, old = planned_board(monkeypatch)
+    b.changed_since = lambda *_: ["app/report.py"]
+    assert worker.dispatch_work(b, b, b.policy, tmp_path)["next_action"]["kind"] == "plan"
+    with pytest.raises(DevelopmentError, match="依赖自己"):
+        cycle.checkpoint(b, b.policy, cycle.snapshot(b, b.policy), 75,
+                         {"event": "contract", "contract": dict(old, version=2, dependencies=[75])})
+
+
+def test_different_missing_paths_are_distinct_but_claim_is_not_a_reset(monkeypatch):
+    from app.development_replan import recover_plan
+    b, contract = planned_board(monkeypatch)
+    task = dict(b.row, contract=contract, contract_digest=digest(contract))
+    events = [{"event":"task_claimed", "key":"old", "action":"execute"},
+              {"event":"run_failed", "claim_key":"old", "stage":"blocked", "reason":"replan_required",
+               "summary":"遗漏文件", "contract_digest":digest(contract), "missing_path":"app/first.py"}]
+    first = deepcopy(task)
+    recover_plan(first, events, b.policy, b, {})
+    events.extend({"event":"contract", "producer":"codex-scheduled", "key":k, "replan_key":first["replan_key"]}
+                  for k in ("first", "second"))
+    same = deepcopy(task)
+    recover_plan(same, events, b.policy, b, {})
+    assert "两次" in same["hold_reason"]
+    events[1]["missing_path"] = "app/another.py"
+    recover_plan(task, events, b.policy, b, {})
+    assert task["replan_attempt"] == 1

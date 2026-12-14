@@ -132,6 +132,13 @@ def dispatch_work(client, owner, policy, directory):
     existing = action and active_claim(state["events"], action["issue"], datetime.now(timezone.utc))
     if client.budget.remaining() <= 210:
         raise StageTimeUp
+    if existing and action["kind"] == "release":
+        from .development_cycle import release_task
+        task = next(t for t in state["tasks"] if t["number"] == action["issue"])
+        release_task(client, policy, state, task["number"], task["resume_release"])
+        state = snapshot(client, policy)
+        action = state.get("next_action")
+        existing = None
     if existing:
         # 正式认领优先恢复。无关交付的再次验收只能排在交接之后。
         result.update(stage="work", next_action=action, excluded=state.get("excluded", []),
@@ -152,6 +159,10 @@ def dispatch_work(client, owner, policy, directory):
     if lane != "legacy":
         remaining.intersection_update(t["number"] for t in state["tasks"] if not set(t.get("labels", [])) &
                                       {policy["labels"]["paused"], policy["labels"]["human"]})
+    # 优先续做，不让积压验收反复挤占开发。阶段交接后给生产验收一次机会。
+    releases = any(e.get("event") == "task_released" and e.get("run_id") == client.run_id for e in state["events"])
+    if lane == "product" and action and (checked or (not releases and action["kind"] != "plan")):
+        remaining.clear()
     if remaining and client.budget.remaining() >= (900 if lane == "legacy" else 480):
         last_at = {e["issue"]: e["at"] for e in checks}
         issue = min(remaining, key=lambda n: (last_at.get(n, ""), n))
@@ -172,7 +183,6 @@ def dispatch_work(client, owner, policy, directory):
             "result_digest": digest(verified), "at": datetime.now(timezone.utc).isoformat()})
         state = snapshot(client, policy)
 
-    releases = any(e.get("event") == "task_released" and e.get("run_id") == client.run_id for e in state["events"])
     maintenance_key = f"dispatch-maintenance:{client.run_id}"
     maintained = any(e.get("key") == maintenance_key for e in state["events"])
     action = state.get("next_action")
@@ -193,21 +203,18 @@ def dispatch_work(client, owner, policy, directory):
         state = snapshot(client, policy)
         action = state.get("next_action")
     result["excluded"] = state.get("excluded", [])
-    if lane == "product" and not active:
+    if lane == "product" and not active and not action:
         intake = sorted((t for t in state["tasks"] if t.get("intake_digest")),
                         key=lambda t: (t["fields"].get("Priority") or "P2",
                                        t["number"] <= policy["product_intake_after"], t["number"]))
-        prepared = any(e.get("event") in {"intake_hold", "intake_ready"} and e.get("run_id") == client.run_id
-                       for t in state["tasks"] for e in t.get("events", []))
         if intake and client.budget.remaining() >= 480:
             first = intake[0]
-            current_task = next((t for t in state["tasks"] if action and t["number"] == action["issue"]), {})
-            if not action or (not prepared and current_task.get("priority") != "P0"):
-                return {**result, "stage": "prepare", "issue": first["number"],
-                        "input_digest": first["intake_digest"], "title": first["title"], "body": first["body"],
-                        "fields": first["fields"]}
+            return {**result, "stage": "prepare", "issue": first["number"],
+                    "input_digest": first["intake_digest"], "title": first["title"], "body": first["body"],
+                    "fields": first["fields"]}
     if not action:
-        waiting = any(t.get("pending_delivery_conflicts") or t.get("awaiting_production") for t in state["tasks"])
+        waiting = any(t.get("state") == "OPEN" and (t.get("awaiting_production") or
+                      any(r["blocking"] for r in t.get("pending_delivery_conflicts", []))) for t in state["tasks"])
         return finish("waiting_production" if waiting else "no_eligible_task",
                       "当前没有可领取任务，候选排除原因已写入日报")
     day, _ = periods(datetime.now(timezone.utc))
