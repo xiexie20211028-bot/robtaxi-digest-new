@@ -34,13 +34,23 @@ plan 在当前运行内完成，不再启动 `codex exec`。合同使用 `robtax
 
 v3 的 dispatch 自动完成 claim，按时段和当日累计时间计算。然后运行 `python3.11 -m app.development_cycle checkpoint --issue N --event FILE --run-id 本次Codex任务ID`。脚本验证版本、主分支基线、实际依赖和保留事项，并更新自动化标签。无关提交不会使合同失效；命中 allowed/relevant 路径才重新规划。
 
-合同保存后用 inspect --issue N 定向读取并继续开发。claim 在控制Issue和任务Issue记录同一事件；同运行恢复有效租约不重复扣额、不延长截止时间，另一运行被拒绝；v2 当天第二项被拒绝，v3 已释放任务按预算重新计算队列。旧无run_id的有效租约先登记唯一归属；过期租约不能复活。系统不得把Project“开发中”误当作正在持有租约。
+收到 replan_required，先核对原分支、原 PR、审核意见和本次失败原因，再对照代码修订上一版合同。版本加一，原目标、测试、验收、风险下限和回退条件保留。先核准最小修改范围，检查 protected_paths 和 reserved_conflicts。只需补传业务状态时限定在传递与展示层。确实必须改受保护机制时列明文件和原因并设置 reserved_decisions，交由用户决定。不可绕开独立复核、降低门槛或另起分支。
+
+需求的 GitHub 正式阻塞优先。合同中的必要依赖 required 和部分依赖 partial 留在 dependencies，部分依赖只能先独立开发到草稿。仅关联的 related 移出 dependencies。对新版及上一版 dependencies 中每个编号，在合同 dependency_evidence 记录分类、影响与当前主分支文件中的原文，path 同时列入 relevant_paths。示例：
+
+```json
+{"dependency_evidence":{"62":{"kind":"partial","path":"app/filter_rules.py","quote":"search_result_unverified_published","reason":"先保存未核实的日期候选，跨日重新入选仍需去重。"}}}
+```
+
+执行中遇到方案错误，保留实际代码和分支，提交 run_failed 检查点，stage=blocked、reason=replan_required、changed 按实际填写。summary 写明缺口和证据。漏文件时另列 missing_path，使用与 summary 一致的仓库相对路径。按 blocked 释放后再派工。同一缺口最多修订两次。涉及受保护决定时用 reason=reserved_decision。网络失败和测试失败按原规则记录，不能冒充规划问题。
+
+需求每班参考分配为恢复 3 分钟、必要规划 5 分钟、开发测试审核交付 29 分钟、收尾 3 分钟。先续做可执行工作，没任务时才整理新需求。规划保持待办，合同保存后 release --stage planned 再 dispatch，拿到 execute 后才设为开发中并通过 preflight。提交审核后待验证，合并后观察中，真实验收后已完成。claim 在控制Issue和任务Issue记录同一事件；同运行恢复有效租约不重复扣额、不延长截止时间，另一运行被拒绝；v2 当天第二项被拒绝，v3 已释放任务按预算重新计算队列。旧无run_id的有效租约先登记唯一归属；过期租约不能复活。系统不得把Project“开发中”误当作正在持有租约。
 
 ## 开发与PR
 
 - 在控制工作区的同级目录创建或恢复独立任务 worktree，分支固定为 `codex/development-N`。开始前查询同一 Issue 的开放 PR；已有一个就续做，超过一个立即停止对账。所有领取、检查点和交付脚本从保持在最新 main 的控制工作区运行，代码与测试在任务 worktree 运行。
 - 只修改合同 allowed_paths。先做最小复现，再实现、定向测试、全量 pytest、配置校验、compileall 和 diff-check；内容逻辑还需固定输入业务回放。
-- 每次有实际修改但验证失败，记录一次 `run_failed`；同一合同最多两轮实际修复。网络重试不计为修复轮次。
+- 每次有实际修改但验证失败，记录一次 `run_failed`；同一证据下最多两轮实际修复，修订合同不重置次数。网络重试不计为修复轮次。
 - 使用 `Primary task: Fixes #N` 或需要生产观察时使用 `Primary task: Refs #N`，添加 `codex-development` 标签并将状态设为待验证。
 - 进度用 `checkpoint` 事件记录 planned、code_changed、tests_passed、pr_created、waiting_ci 或 blocked；摘要不得包含凭据、完整错误输出、提示词或模型思考。
 

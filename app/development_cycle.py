@@ -11,12 +11,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.development_policy import (DevelopmentError, RISK_LEVELS, check_fresh, digest, effective_risk, heartbeat_transition,
-                                    periods, require, reserve, select_tasks, task_exclusion_reason, timestamp, validate_contract,
+                                    periods, require, reserve, safe_path, select_tasks, task_exclusion_reason, timestamp, validate_contract,
                                     validate_policy, verify_review)
 from app.development_runtime import GitHub, repository_lock, run
-from app.development_recovery import RecoveryBudget
+from app.development_recovery import RecoveryBudget, RequestFailure
 from app.development_intake import is_product, needs_intake, intake_key, prepare_product
-from app.development_resume import defer_conflicts, recovery_state, reserved_paths
+from app.development_replan import dependency_blocks, recover_plan, revision_metadata
+from app.development_resume import recovery_state, reserved_paths
 from app.development_lease import isolated_output, require_exclusive_run, run_directory, unfinished_runs, validate_health_receipt, expired_receipts
 from app.development_budget import (ONE_OFF_TEST_START, budgeted, one_off_test_seconds, remaining_seconds,
                                     scheduled_start_delay, scheduled_window, window_seconds, verifier_for_task, queue_entry_verified)
@@ -178,11 +179,25 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                                           and e.get("contract_digest", digest(contract)) == digest(contract)
                                           for e in history)
             for dependency in contract["dependencies"]:
-                require(dependency != task["number"], "任务不能依赖自己")
+                if dependency == task["number"]:
+                    task["blocked_reason"] = "旧方案依赖自身，需核实"
+                    break
                 actual = next((t for t in tasks if t["number"] == dependency), None)
-                dependency_state = actual["state"] if actual else client.api(f"repos/{policy['repository']}/issues/{dependency}")["state"].upper()
+                try:
+                    dep = actual or client.api(f"repos/{policy['repository']}/issues/{dependency}")
+                except RequestFailure as exc:
+                    if exc.status != 404:
+                        raise
+                    dep = {}
+                dependency_state = str(dep.get("state", "")).upper()
+                if dependency_state not in {"OPEN", "CLOSED"} or "pull_request" in dep:
+                    task["blocked_reason"] = f"无法核实前置任务 #{dependency}"
+                    break
                 if dependency_state == "OPEN" and dependency not in task["blockers"]:
-                    task["blockers"].append(dependency)
+                    if lane == "product":
+                        dependency_blocks(task, plans[-1], dependency)
+                    else:
+                        task["blockers"].append(dependency)
         prs = by_issue.get(task["number"], [])
         if lane != "legacy" and len(prs) > 1:
             task["blocked_reason"] = "同一工程单有多个开放主 PR，等待核对"
@@ -280,7 +295,7 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
             resume = False
             if lane != "legacy":
                 resume = recovery_state(client, task, history, main, ci_failures if prs else [])
-                defer_conflicts(task, reserved)
+                recover_plan(task, history, policy, client, reserved)
             health = health_tasks.get(task["number"], {})
             if health and not queue_entry_verified(health_queue, health):
                 health = {**health, "actionable": False, "blocked_reason": health.get("blocked_reason") or "该事故缺少逐项正式同步证据"}
@@ -298,7 +313,10 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                 failed = [e for e in history if e.get("event") == "run_failed" and e.get("changed") is True
                           and e.get("passed") is not True and (not e.get("at") or e["at"] > passed_at)]
                 latest = failed[-1]
-                evidence = health.get("evidence_digest") if lane == "fault" else digest(task.get("body"))
+                evidence = health.get("evidence_digest") if lane == "fault" else digest((task.get("body") or "").strip())
+                # 兼容旧版对未清理首尾空白的正文存下的摘要。
+                if lane == "product" and latest.get("evidence_digest") == digest(task.get("body")):
+                    evidence = latest["evidence_digest"]
                 if (latest.get("evidence_digest") and evidence and latest["evidence_digest"] != evidence
                         and (lane == "product" or health.get("actionable"))):
                     # 新事实才允许重评。不能靠重写合同、换运行 ID 或重复旧报告清零。
@@ -312,7 +330,8 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                         task["repair_attempts"] += 1
             if task.get("risk") not in RISK_LEVELS:
                 task["blocked_reason"] = "风险尚未评估"
-            if task.get("review_needed") and not task.get("ci_failed") and periods(datetime.now(timezone.utc))[0] <= review_available_after(task["open_pr"], history):
+            if (task.get("review_needed") and not task.get("ci_failed") and not task.get("replan_required")
+                    and periods(datetime.now(timezone.utc))[0] <= review_available_after(task["open_pr"], history)):
                 task["blocked_reason"] = "等待下一天独立复核"
             production = (task.get("contract") or {}).get("production", {})
             blocked_sources = {i.get("source_id") for i in health_queue.get("blocked_incidents", []) if i.get("source_id")}
@@ -324,14 +343,15 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
             if production.get("kind") in {"source", "task"}:
                 registration = verifier_for_task(policy, task["number"], events, task.get("contract"))
                 if registration.get("kind") != production["kind"] or (production["kind"] == "source" and registration.get("source_id") != production.get("source_id")):
-                    if lane == "product" and production["kind"] == "task" and not prs:
+                    if lane == "product" and production["kind"] == "task" and (
+                            not prs or task.get("replan_required") or task.get("stale")):
                         task["draft_only"] = True
                     else:
                         task["blocked_reason"] = "缺少任务绑定的可信生产验收器"
             if not task_exclusion_reason(task, policy):
                 releases = [e for e in history if e.get("event") == "task_released" and e.get("stage") == "blocked"]
                 release = releases[-1] if releases else {}
-                same_block = (not resume and bool(release) and release.get("evidence_key") not in LEGACY_REVIEW_WAITS
+                same_block = (not resume and not task.get("replan_required") and bool(release) and release.get("evidence_key") not in LEGACY_REVIEW_WAITS
                               and release.get("evidence_digest") == (task.get("health_evidence_digest") or task.get("contract_digest"))
                               and not released_for_review_changes(release, history)
                               and not tested_replacement_for_gate(task, release, history))
@@ -363,7 +383,16 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                       and active_claim(events, e["issue"], datetime.now(timezone.utc))}
     require(len(active_numbers) <= 1, "多个有效任务租约，需要先对账")
     if active_numbers:
-        selection = select_tasks([t for t in tasks if t["number"] in active_numbers], policy)
+        current = [t for t in tasks if t["number"] in active_numbers]
+        selection = select_tasks(current, policy)
+        if current and lane != "legacy":
+            task = current[0]
+            lease = active_claim(events, task["number"], datetime.now(timezone.utc))
+            proof = next((e for e in reversed(task.get("events", []))
+                          if e.get("claim_key") == lease["key"] and e.get("event") in {"contract", "run_failed"}), None)
+            if proof and (proof["event"] == "contract" or proof.get("stage") == "blocked"):
+                task["resume_release"] = "planned" if proof["event"] == "contract" else "blocked"
+                selection["next_action"] = {"kind": "release", "issue": task["number"]}
     elif claimed and not budgeted(policy):
         numbers = {e["issue"] for e in claimed}
         require(len(numbers) == 1, "当天存在多个任务领取，需要对账")
@@ -521,6 +550,7 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
     require(policy["mode"] != "pilot" or requested == policy["pilot_issue"], "试点阶段不能领取其他任务")
     action = (state.get("next_action") or {}).get("kind")
     require((state.get("next_action") or {}).get("issue") == requested, "任务不是当前确定性队列首项")
+    require(action != "release", "已有阶段证据，请先释放原认领")
     frozen = any(e.get("event") == "release_freeze" and not e.get("resolved") for e in state["events"])
     require(not frozen or action == "review", "存在发布冻结；只能继续复核，不能开发或交付")
     contract = task.get("contract")
@@ -535,6 +565,12 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
     existing = active_claim(state["events"], requested, now)
     if getattr(client, "budget", None):
         require(client.budget.remaining() > 120, "已进入收尾时间")
+
+    def claim_status(stage):
+        if lane == "product" and stage == "plan":
+            return "待验证" if task.get("open_pr") else "待办"
+        return "待验证" if stage in {"review", "delivery"} else "开发中"
+
     if existing:
         if not existing.get("run_id") and getattr(client, "run_id", None):
             adoption = {"event": "lease_adopted", "key": f"lease-owner:{existing['key']}",
@@ -545,7 +581,7 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
         require_owner(client, existing)
         # 控制Issue已写、任务Issue未写时补齐相同事件，不能再扣额度。
         _deduplicated_append(client, existing, task.get("events", []), requested)
-        set_status(client, requested, "待验证" if action in {"review", "delivery"} else "开发中")
+        set_status(client, requested, claim_status(existing["action"]))
         return {"schema_version": "robtaxi-codex-task-v1", "main_sha": state["main_sha"], "task": task, "claim": existing, "resumed": True}
     require(not any(active_claim(state["events"], e["issue"], now) for e in state["events"]
                     if e.get("event") == "task_claimed"), "另一任务仍有有效租约")
@@ -564,6 +600,9 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
     event = {**reserve(state["events"], policy, now, "task", key), "event": "task_claimed",
              "issue": requested, "action": action, "contract_digest": digest(contract) if contract and action != "plan" else None,
              "run_id": getattr(client, "run_id", None), "lease_until": deadline.isoformat()}
+    if lane != "legacy" and action == "plan":
+        event.update(lane=lane, previous_contract_digest=task.get("contract_digest"),
+                     replan_cause=task.get("replan_cause"), replan_key=task.get("replan_key"))
     if task.get("project_gate_failure_keys") and action in {"review", "delivery"}:
         event["project_gate_failure_keys"] = task["project_gate_failure_keys"]
     if action == "delivery" and task.get("recover_delivery"):
@@ -574,7 +613,7 @@ def claim(client: GitHub, policy: dict, state: dict, *, issue: int | None = None
                      repair_base_sha=state["main_sha"], repair_branch=pr["headRefName"])
         if task.get("refresh_required") is True:
             event["refresh_required"] = True
-    set_status(client, requested, "待验证" if action in {"review", "delivery"} else "开发中")
+    set_status(client, requested, claim_status(action))
     client.append(event)
     client.append(event, requested)
     return {"schema_version": "robtaxi-codex-task-v1", "main_sha": state["main_sha"],
@@ -643,6 +682,22 @@ def release_task(client: GitHub, policy: dict, state: dict, issue: int, stage: s
              "at": datetime.now(timezone.utc).isoformat()}
     if related:
         event["waiting_on_deliveries"] = related
+    if getattr(client, "lane", None) == "product":
+        proof = proofs[-1]
+        status = None
+        if stage == "waiting_production":
+            status = "待验证" if related else "观察中"
+        elif stage in {"pr_created", "waiting_review", "waiting_ci"}:
+            status = "待验证"
+        elif stage == "changes_requested":
+            status = "开发中"
+        elif stage == "blocked" and (proof.get("reason") == "reserved_decision" or
+                                     (not task.get("open_pr") and not proof.get("changed"))):
+            status = "待办"
+        elif stage == "planned" and proof["contract"].get("reserved_decisions"):
+            status = "待办"
+        if status and task.get("state") == "OPEN" and task.get("status") not in {status, "已完成", "已取消"}:
+            set_status(client, issue, status)
     _deduplicated_append(client, event, events, None)
     _deduplicated_append(client, event, history, issue)
     return event
@@ -666,7 +721,13 @@ def checkpoint_contract(client: GitHub, state: dict, task: dict, contract: dict)
         client.label(issue, "human" if contract["reserved_decisions"] else "ready")
         return {"event": "contract", "skipped": "执行说明已保存，恢复标签", "contract": contract}
     require(contract["version"] == previous.get("version", 0) + 1, "执行说明版本必须递增一次")
-    event = {"event": "contract", "producer": "codex-scheduled", "contract": contract,
+    require(issue not in contract["dependencies"], "任务不能依赖自己")
+    for number in set(contract["dependencies"]) - set(previous.get("dependencies", [])):
+        dep = client.api(f"repos/{client.repo}/issues/{number}")
+        require(dep.get("state") in {"open", "closed"} and "pull_request" not in dep, "需要真实前置任务")
+    metadata = revision_metadata(previous, contract, lease, getattr(client, "policy", {}),
+                                 lambda path: run(["git", "show", f"{state['main_sha']}:{path}"], cwd=ROOT))
+    event = {**metadata, "event": "contract", "producer": "codex-scheduled", "contract": contract,
              "claim_key": lease["key"], "run_id": getattr(client, "run_id", None),
              "key": f"contract:{issue}:{digest(contract)}", "at": now.isoformat()}
     result = _deduplicated_append(client, event, task.get("events", []), issue)
@@ -742,10 +803,18 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
         event.update(base_sha=state["main_sha"], lane=client.lane)
         if kind == "run_failed":
             reason = payload.get("reason", "blocked")
-            require(reason in {"network", "interrupted", "tests_failed", "blocked", "reserved_decision"},
+            if reason == "replan_required":
+                require(stage == "blocked" and claim_event.get("action") == "execute"
+                        and len(summary.strip()) >= 8, "需要执行阶段的具体规划缺口")
+                if "missing_path" in payload:
+                    path = payload["missing_path"]
+                    require(safe_path(path) and not any(x in path for x in "*?[]") and path in summary
+                            and path not in task["contract"]["allowed_paths"], "缺少具体遗漏文件")
+                    event["missing_path"] = path
+            require(reason in {"network", "interrupted", "tests_failed", "blocked", "reserved_decision", "replan_required"},
                     "未知失败类别")
             event.update(reason=reason, evidence_digest=task.get("health_evidence_digest") if client.lane == "fault"
-                         else digest(task.get("body")))
+                         else digest((task.get("body") or "").strip()))
     if "cause_key" in payload:
         cause_key = payload["cause_key"]
         pr = task.get("open_pr") or {}
