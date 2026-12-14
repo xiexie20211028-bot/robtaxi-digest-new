@@ -1,8 +1,8 @@
 """两个入口各记进度，日报只入队一次，云端可从控制记录恢复。"""
 from datetime import datetime, timedelta
 
-from app.development_digest import BEIJING, daily_requests, schedule_streak, split_heartbeat_transition
-from app.development_notifications import drain, notification, requested_notifications
+from app.development_digest import BEIJING, daily_requests, render_digest, schedule_streak, split_heartbeat_transition
+from app.development_notifications import DeliveryFailure, drain, notification, requested_notifications
 from app.development_outcomes import build_outcome, publish_outcome, render_outcome
 from app.development_policy import digest
 from app.health_issue import sync_health_issue
@@ -52,7 +52,9 @@ def test_single_daily_request_contains_both_lanes_and_product_hold():
     evening = result("21:30", events=client.events())
     assert publish_outcome(client, evening, notification)["request_dispatch"]
     assert not publish_outcome(client, evening, notification)["request_dispatch"]
-    messages = [e for e in client.events() if e["event"] == "notification_requested"]
+    # 双入口不能先把未收尾的统计写死在通知里。
+    assert not any(e["event"] == "notification_requested" for e in client.events())
+    messages = list(daily_requests(client.events(), notification, datetime(2026, 12, 13, 22, tzinfo=BEIJING)))
     assert [e["event_id"] for e in messages] == ["daily:2026-12-13"]
     assert all(s in messages[0]["text"] for s in ("故障新增 1 项", "需求开发", "#321 请确定上线范围"))
     assert "缺少回执" not in messages[0]["text"]
@@ -77,6 +79,23 @@ def test_same_day_catchup_waits_for_last_slot_cutoff():
     assert not list(daily_requests(client.events(), notification, cutoff - timedelta(seconds=1)))
     message, = daily_requests(client.events(), notification, cutoff)
     assert message["event_id"] == "daily:2026-12-13" and "缺少回执 09:30、21:30" in message["text"]
+
+
+def test_rebuilt_daily_retries_only_failed_channel_and_keeps_same_key():
+    client = Ledger()
+    yesterday = (datetime.now(BEIJING).date() - timedelta(days=1)).isoformat()
+    publish_outcome(client, result(day=yesterday), notification)
+    calls = []
+    def send(channel, text, key):
+        calls.append((channel, text, key))
+        if channel == "wecom" and len(calls) == 2:
+            raise DeliveryFailure("failed", "configuration")
+    assert not drain(client, sender=send)["complete"]
+    assert drain(client, sender=send)["complete"]
+    assert drain(client, sender=send)["complete"]
+    assert [c[0] for c in calls] == ["feishu", "wecom", "wecom"] and calls[1] == calls[2]
+    receipts = [e for e in client.events() if e["event"] == "notification_receipt" and e["status"] == "success"]
+    assert len(receipts) == 2 and {e["notification_key"] for e in receipts} == {"notification:" + digest("daily:" + yesterday)}
 
 
 def test_schedule_streak_checks_consecutive_slots_and_confirmed_end_and_release():
@@ -106,7 +125,108 @@ def test_schedule_streak_checks_consecutive_slots_and_confirmed_end_and_release(
     assert schedule_streak(events, now)["count"] == 0
     events.append({"event": "task_released", "claim_key": "claim", "run_id": latest})
     assert schedule_streak(events, now)["count"] == 7
-    assert schedule_streak(events, now - timedelta(minutes=10))["as_of"] == "2026-12-13 11:00"
+    assert schedule_streak(events, now - timedelta(minutes=21))["as_of"] == "2026-12-13 11:00"
+    assert schedule_streak(events, now - timedelta(minutes=10))["as_of"] == "2026-12-13 21:30"
+
+
+def test_four_shifts_include_early_finish_and_budget_from_actual_ledger_times():
+    # #100 于 12 月 13 日和 14 日的实际登记、报告、收尾时间（北京），只保留到秒。
+    events = [notification("daily:2026-12-13", "历史日报")]
+    for day, slot, start, end, finish in (
+        ("2026-12-13", "21:30", "21:30:15", "21:40:02", "21:40:26"),
+        ("2026-12-14", "09:30", "09:30:22", "09:40:11", "09:40:29"),
+        ("2026-12-14", "11:00", "11:00:09", "11:32:57", "11:33:17"),
+        ("2026-12-14", "21:30", "21:30:11", "21:35:15", "21:35:37"),
+    ):
+        report = result(slot, day)
+        run_id = report["run_id"]
+        report.update(started_at=f"{day}T{start}+08:00", finished_at=f"{day}T{end}+08:00",
+                      execution_outcome="waiting_production" if slot == "11:00" else "no_eligible_task")
+        deadline = datetime.fromisoformat(f"{day}T{slot}+08:00") + timedelta(minutes=40 if slot == "11:00" else 25)
+        events.extend([{"event": "run_started", "run_id": run_id, "at": report["started_at"],
+                        "slot": slot, "lane": report["lane"], "trigger": "schedule", "deadline": deadline.isoformat()},
+                       {"event": "run_outcome", "run_id": run_id, "result": report},
+                       {"event": "run_finished", "run_id": run_id, "outcome": report["execution_outcome"],
+                        "at": f"{day}T{finish}+08:00"}])
+    now = datetime(2026, 12, 14, 21, 35, 38, tzinfo=BEIJING)
+    assert not list(daily_requests(events[:-1], notification, now))
+    assert not list(daily_requests(events, notification, now - timedelta(seconds=2)))
+    assert not list(daily_requests(events + [{"event": "task_claimed", "run_id": run_id, "key": "open"}], notification, now))
+    request, = daily_requests(events, notification, now)
+    assert all(v in request["text"] for v in ("正常收尾 3/3", "49/90 分钟", "连续正常调度 4/7"))
+    assert not list(daily_requests(events + [request], notification, now))
+
+
+def test_plans_are_not_code_or_online_delivery_and_next_steps_include_real_holds():
+    tasks = []
+    for number in (60, 61, 63, 65, 75):
+        contract = {"issue": number}
+        task = {"number": number, "contract": contract, "contract_digest": digest(contract), "state": "OPEN",
+                "events": [{"event": "contract", "issue": number, "contract": contract, "claim_key": "lease",
+                            "run_id": "2026-12-13-11:00", "at": "2026-12-13T11:01:00+08:00"}]}
+        if number in {60, 63}:
+            task["hold_reason"] = "受保护配置" if number == 60 else "强制审核规则"
+        if number == 75:
+            task.update(replan_required=True, replan_cause="scope")
+        tasks.append(task)
+    product = result("11:00", tasks=tasks)
+    assert product["progress_issues"] == [60, 61, 63, 65, 75]
+    assert product["developed_issues"] == product["online_verified"] == []
+    fault = result("21:30", tasks=[{"number": 175, "labels": ["automation:paused"]}],
+                   excluded=[{"issue": 190, "reason": "等待下一天独立复核"}])
+    fault.update(production_date="2026-12-12", health_evidence_status="last_known")
+    text = render_digest(product["day"], [product, fault])
+    for expected in ("整理需求 5 项，实际开发 0 项", "线上验收通过 0 项", "#60 受保护配置", "#63 强制审核规则",
+                     "修订 #75 开发方案（需核对修改范围）", "明日独立审核 #190", "暂停 1 项", "最近一次有效自检为 2026-12-12"):
+        assert expected in text
+    assert "故障新增 0 项" not in text
+    fault["production_timing"] = {"summary": "计划 08:47，尚未创建生产运行"}
+    assert "新闻生产  计划 08:47，尚未创建生产运行" in render_digest(product["day"], [product, fault])
+
+
+def test_report_requires_code_and_review_records_and_does_not_copy_raw_logs():
+    checkpoint = {"event": "checkpoint", "run_id": "2026-12-13-09:30", "issue": 190, "claim_key": "claim",
+                  "head_sha": "a" * 40, "contract_digest": "hash", "at": "2026-12-13T09:37:57+08:00"}
+    records = [{**checkpoint, "stage": "code_changed"},
+               {**checkpoint, "stage": "tests_passed", "summary": "定向 21 项、全量 883 项通过（1 skipped）。不发送原始日志"},
+               {**checkpoint, "stage": "pr_created"},
+               {**checkpoint, "event": "review", "verdict": "changes_requested", "base_sha": "b" * 40,
+                "evidence": "测试不足，等待修正"}]
+    report = result(tasks=[{"number": 190, "contract_digest": "hash", "events": records}])
+    text = render_outcome(report)
+    assert all(s in text for s in ("已修改代码 #190", "#190 883 项测试通过", "已提交审核 #190", "审核退回 #190"))
+    assert "独立审核通过" not in text and "不发送原始日志" not in text
+    assert "自动合并 0 项，线上验收通过 0 项" in text
+
+
+def test_busy_digest_preserves_runtime_and_decisions_within_channel_limit():
+    fault = result("21:30")
+    product = result("11:00")
+    for report in (fault, product):
+        report.update(requeued=list(range(300, 325)), paused=[152], waiting_production=list(range(45, 55)),
+                      progress_evidence=[{"issue": 190, "stage": "tests_passed", "type": "automatic"}],
+                      stalls={str(n): {"count": 5, "reason": "未解决" * 20} for n in range(120, 132)})
+    product["intake_holds"] = [{"issue": n, "reason": "需决定是否启用检查" * 6} for n in [60, 63]]
+    fault["production_timing"] = {"summary": "08:47 尚未创建生产任务"}
+    report = render_digest(product["day"], [fault, product], streak={"count": 4, "as_of": "2026-12-13 21:30"})
+    text = notification("daily:2026-12-13", report)["text"]
+    assert len(text.encode()) <= 1800
+    assert all(s in text for s in ("故障修复", "需求开发", "08:47", "#60", "#63", "4/7", "下一步", "/issues/100"))
+
+
+def test_expected_review_production_and_not_yet_scheduled_are_not_stalls():
+    tasks = [{"number": 190, "blocked_reason": "等待下一天独立复核"},
+             {"number": 71, "target": "未来", "status": "待办"},
+             {"number": 89, "target": "下周", "status": "Inbox"},
+             {"number": 130, "awaiting_production": {"number": 111}},
+             {"number": 75, "state": "OPEN", "blocked_reason": "等待来源恢复"}]
+    excluded = [{"issue": t["number"], "reason": t.get("blocked_reason", "尚未开始")} for t in tasks]
+    for slot in ("09:30", "11:00"):
+        first = result(slot, tasks=tasks, excluded=excluded)
+        next_run = result(slot, "2026-12-14", tasks=tasks, excluded=excluded,
+                          events=[{"event": "run_outcome", "result": first}])
+        assert list(next_run["stalls"]) == ["75"]
+        assert next_run["stalls"]["75"]["count"] == 2
 
 
 def test_unavailable_or_empty_slot_does_not_reset_stall_and_other_lane_does_not_increment():

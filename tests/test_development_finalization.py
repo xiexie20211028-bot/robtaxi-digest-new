@@ -37,6 +37,42 @@ def setup(tmp_path, monkeypatch, c):
     return tmp_path / ".local/robtaxi-development/runs" / c.run_id
 
 
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_split_evening_dispatch_only_after_release_without_rewriting_outcome(tmp_path, monkeypatch, lost_response):
+    c = Client()
+    root = setup(tmp_path, monkeypatch, c)
+    c.run_started.update(lane="fault", slot="21:30")
+
+    def dispatch(*args):
+        assert c.rows[-1]["event"] == "run_finished"
+        assert "notification_only=true" in args
+        c.calls.append(args)
+        if lost_response:
+            raise DevelopmentError("通知派发结果未知")
+
+    c.gh = dispatch
+    result = finalize_run(c, "no_eligible_task")
+    assert [r["event"] for r in c.rows] == ["run_outcome", "run_finished"]
+    assert result["outcome"] == c.rows[-1]["outcome"] == "no_eligible_task"
+    assert len(c.calls) == 1 and bool(result["reporting_error"]) == lost_response
+    assert json.loads((root / "completion.json").read_text())["notification_dispatch"] == (
+        "pending_cloud_outbox" if lost_response else "requested")
+
+
+def test_split_evening_release_failure_never_dispatches_early_digest(tmp_path, monkeypatch):
+    c = Client()
+    setup(tmp_path, monkeypatch, c)
+    c.run_started.update(lane="fault", slot="21:30")
+
+    def interrupted(client, outcome):
+        raise DevelopmentError("收尾未确认")
+
+    monkeypatch.setattr(cycle, "finish_run", interrupted)
+    result = finalize_run(c, "no_eligible_task")
+    assert not result["finished"] and not c.calls
+    assert [r["event"] for r in c.rows] == ["run_outcome"]
+
+
 def test_failed_health_sync_generates_formal_daily_before_finish(tmp_path, monkeypatch):
     c = Client(); root = setup(tmp_path, monkeypatch, c)
     result = finalize_run(c, "failed", error="旧事故记录失配")

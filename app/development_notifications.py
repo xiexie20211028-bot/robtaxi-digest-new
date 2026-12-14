@@ -157,16 +157,19 @@ def drain(client, *, sender=send_channel, sleep=time.sleep, monotonic=time.monot
     deadline = monotonic() + budget_seconds
     events = client.events()
     results = []
-    # 云端仅可写回执。若晚班未运行，从正式回执复原日报，仍按同一日期键去重。
-    recovered = list(daily_requests(events, notification, datetime.now(timezone.utc)))
+    # 晚班收尾后从正式记录汇总；两渠道都成功的日期不再重算，单渠道恢复仍沿用原键。
+    receipts = {}
+    for event in events:
+        if event.get("event") == "notification_receipt":
+            validate_receipt(event)
+            receipts.setdefault(event["notification_key"], {})[event["channel"]] = event
+    delivered = {key for key, states in receipts.items()
+                 if all(states.get(c, {}).get("status") == "success" for c in CHANNELS)}
+    recovered = list(daily_requests(events, notification, datetime.now(timezone.utc), delivered=delivered))
     for request in requested_notifications([*events, *recovered]):
         statuses = {}
         for channel in CHANNELS:
-            history = [e for e in events if e.get("event") == "notification_receipt"
-                       and e.get("notification_key") == request["key"] and e.get("channel") == channel]
-            for event in history:
-                validate_receipt(event)
-            latest = history[-1] if history else {}
+            latest = receipts.get(request["key"], {}).get(channel, {})
             if latest.get("status") in {"success", "unknown"}:
                 statuses[channel] = latest["status"]
                 continue
