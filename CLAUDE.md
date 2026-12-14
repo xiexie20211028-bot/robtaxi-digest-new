@@ -34,7 +34,7 @@ python -m app.validate_sources ./sources.json
 | 北京时间 | Workflow | 职责 |
 |---|---|---|
 | 手动入口 | `robtaxi-industry-agent.yml` | 独立研究诊断；45 分钟超时，无每日定时 |
-| 09:00 | `robtaxi-digest-pages.yml` | 启动 Agent 与 legacy，工件校验、合并、Pages 部署、通知和自检；不是保证送达时间 |
+| 08:47 | `robtaxi-digest-pages.yml` | 启动 Agent 与 legacy，工件校验、合并、Pages 部署、通知和自检；不是保证送达时间 |
 | 09:30 | `robtaxi-digest-shadow.yml` | `optimized` 独立影子运行，不部署、不通知 |
 | 10:30 | `robtaxi-agent-review.yml` | Agent、legacy、optimized 和次日回看的盲态事件级复盘 |
 | 10:30 | Codex 桌面端项目定时任务 | 本机健康对账与单项研发闭环；独立 worktree，旧 WorkBuddy 调度保持暂停 |
