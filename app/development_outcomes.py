@@ -17,6 +17,40 @@ SCHEMA = "robtaxi-development-outcome-v1"
 PROGRESS_STAGES = {"planned", "code_changed", "tests_passed", "pr_created"}
 
 
+def _digest_titles(tasks, changed):
+    """优先显示新闻来源所属企业。来源台账不完整时仍保留可读的任务摘要。"""
+    titles, names = {}, {}
+    if any(task.get("health_source") for task in tasks if task["number"] in changed):
+        try:
+            data = json.loads((Path(__file__).resolve().parents[1] / "sources.json").read_text())
+            companies = {c["id"]: c["name"] for c in data["companies"]}
+            names = {s["id"]: companies.get(s.get("source_company_id")) or s["name"] for s in data["sources"]}
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            pass
+    for task in tasks:
+        if task["number"] not in changed or not task.get("title"):
+            continue
+        title = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", task["title"])
+        company = names.get(task.get("health_source"))
+        if company:
+            title = f"{company} 新闻来源"
+        titles[str(task["number"])] = title if len(title) <= 40 else title[:39] + "…"
+    return titles
+
+
+def _hold_detail(task, reserved):
+    contract = task.get("contract") or {}
+    if "automation_policy" in reserved:
+        paths = contract.get("allowed_paths", [])
+        if ".github/workflows/robtaxi-pr-checks.yml" in paths:
+            return "是否将代码质量检查设为强制要求"
+        if any(path.startswith("requirements") for path in paths):
+            return "是否允许调整依赖版本和自动运行配置"
+        if "app/self_check.py" in paths:
+            return "是否允许改动健康自检程序"
+    return (task.get("hold_reason") or str(reserved[0]))[:60]
+
+
 def evidence_order(origin: dict, previous: dict) -> int:
     """生产日期优先；旧格式缺日期时按生产运行和attempt比较，不能按补录时间。"""
     day, old_day = str(origin.get("date") or "")[:10], str(previous.get("date") or "")[:10]
@@ -399,7 +433,7 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
                 continue
             reserved = (task.get("contract") or {}).get("reserved_decisions") or []
             if task.get("hold_reason") or reserved:
-                holds[number] = (task.get("hold_reason") or str(reserved[0]))[:60]
+                holds[number] = _hold_detail(task, reserved)
             elif task.get("replan_required"):
                 replans[number] = {"scope": "需核对修改范围", "dependencies": "需核实依赖",
                                    "overlap": "需核实与故障修改的冲突"}.get(task.get("replan_cause"))
@@ -412,8 +446,7 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
                       replan_reasons={str(n): reason for n, reason in replans.items() if reason},
                       schedule_streak=schedule_streak(events, timestamp(run_started["at"])),
                       requeued=sorted(requeued),
-                      titles={str(t["number"]): t["title"][:26] for t in tasks
-                              if t.get("title") and t["number"] in changed_issues},
+                      titles=_digest_titles(tasks, changed_issues),
                       online_verified=sorted({e["issue"] for e in evidence if e.get("online")}),
                       new_faults=[key for key, row in decision.get("incidents", {}).items()
                                   if source_complete and current_data and decision.get("run_id") and row.get("occurrence_count") == 1

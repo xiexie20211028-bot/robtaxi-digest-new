@@ -410,3 +410,15 @@ def test_historical_offline_replay_is_not_live_and_requeue_is_explicit():
     assert failed["verified_issues"] == [] and failed["requeued"] == [321]
     text = render_outcome(failed)
     assert "海外新闻栏目" in text and "退回继续处理 #321" in text and "等待生产验证 #321" not in text
+
+
+def test_digest_uses_company_and_plain_language_for_protected_changes():
+    from app.development_outcomes import _digest_titles, _hold_detail
+    source = {"number": 190, "title": "[AUTO][P1] 修复 pony_news_structured：consecutive_empty_listing",
+              "health_source": "pony_news_structured"}
+    assert "小马智行" in _digest_titles([source], {190})["190"]
+    assert _digest_titles([{"number": 321, "title": "[P2] 新闻显示"}], {321})["321"] == "新闻显示"
+    for path, expected in [("requirements.txt", "依赖版本"), (".github/workflows/robtaxi-pr-checks.yml", "强制要求"),
+                           ("app/self_check.py", "健康自检")]:
+        task = {"contract": {"allowed_paths": [path]}, "hold_reason": "保留 " + path}
+        assert expected in _hold_detail(task, ["automation_policy"])
