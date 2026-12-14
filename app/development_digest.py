@@ -35,7 +35,7 @@ def _schedule_records(events: list[dict], now: datetime):
                     first = min(first or at, at)
         except (DevelopmentError, KeyError, TypeError, ValueError, AttributeError):
             continue
-    successes = {}
+    successes, failures = {}, {}
     for start, rows in starts.items():
         try:
             run, = rows
@@ -47,21 +47,25 @@ def _schedule_records(events: list[dict], now: datetime):
                     and e.get("key") not in released) for e in history)
                     or report["run_id"] != run["run_id"] or report["trigger"] != "schedule"
                     or (report["day"], report["slot"], report["lane"]) != (start.date().isoformat(), run["slot"], run["lane"])
-                    or report["started_at"] != run["at"] or report["execution_outcome"] != finish["outcome"]
-                    or finish["outcome"] not in {"progress", "waiting_production", "needs_approval", "no_eligible_task"}
+                    or report["started_at"] != run["at"]
                     or timestamp(finish["at"]) > now
                     or not timestamp(run["at"]) <= timestamp(report["finished_at"]) <= timestamp(finish["at"])
                     < timestamp(run["deadline"])):
                 continue
-            successes[start] = (run["run_id"], run["lane"], timestamp(finish["at"]))
+            # 失败也有正式结束时刻，必须及时报出，但不能增加连续成功或刷新健康心跳。
+            if finish["outcome"] in {"failed", "budget_exhausted"}:
+                failures[start] = "执行失败" if finish["outcome"] == "failed" else "预算耗尽"
+            elif (report["execution_outcome"] == finish["outcome"]
+                  and finish["outcome"] in {"progress", "waiting_production", "needs_approval", "no_eligible_task"}):
+                successes[start] = (run["run_id"], run["lane"], timestamp(finish["at"]))
         except (DevelopmentError, KeyError, TypeError, ValueError, AttributeError):
             continue
-    return first, successes
+    return first, successes, failures
 
 
 def split_heartbeat_transition(events: list[dict], now: datetime, hours: int = 36) -> dict | None:
     """分别检查定时运行是否正常收尾，绝不代替自检、生产恢复或业务验收。"""
-    first, successes = _schedule_records(events, now)
+    first, successes, _ = _schedule_records(events, now)
     if first is None:
         return None
     confirmed = {lane: max((at for _, key, at in successes.values() if key == lane), default=None)
@@ -80,18 +84,18 @@ def split_heartbeat_transition(events: list[dict], now: datetime, hours: int = 3
 
 def schedule_streak(events: list[dict], now: datetime) -> dict:
     """正常提前收尾立即计入，未结束时段不预支成功，错过窗口则中断。"""
-    _, confirmed = _schedule_records(events, now)
-    return _streak(confirmed, now.astimezone(BEIJING))
+    _, confirmed, failures = _schedule_records(events, now)
+    return _streak(confirmed, failures, now.astimezone(BEIJING))
 
 
-def _streak(confirmed: dict, local: datetime) -> dict:
+def _streak(confirmed: dict, failures: dict, local: datetime) -> dict:
     slots = []
     for offset in range(4):
         day = local - timedelta(days=offset)
         for periods in WINDOWS.values():
             for hour, minute, minutes in periods:
                 start = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                if start in confirmed or start + timedelta(minutes=minutes) <= local:
+                if start in confirmed or start in failures or start + timedelta(minutes=minutes) <= local:
                     slots.append(start)
     expected = sorted(slots, reverse=True)[:7]
     successes = []
@@ -312,17 +316,19 @@ def daily_requests(events: list[dict], factory, now: datetime, *, delivered=()):
             continue
         rows = [r for r in results if r["day"] == day]
         cutoff = min(now.astimezone(BEIJING), datetime.fromisoformat(day + "T23:59:59").replace(tzinfo=BEIJING))
-        _, complete = _schedule_records(events, cutoff)
-        streak = _streak(complete, cutoff)
+        _, complete, failures = _schedule_records(events, cutoff)
+        streak = _streak(complete, failures, cutoff)
         if streak["as_of"] != day + " 21:30":
             continue
         slots = [start for start in complete if start.date() == cutoff.date()]
+        failed = {s.strftime("%H:%M"): reason for s, reason in failures.items() if s.date() == cutoff.date()}
         runtime = f"正常收尾 {len(slots)}/{len(SLOTS)} 个时段，"
-        unconfirmed = {r["slot"] for r in rows} - {s.strftime("%H:%M") for s in slots}
+        runtime += "".join(f"{slot} {reason}，" for slot, reason in sorted(failed.items()))
+        unconfirmed = {r["slot"] for r in rows} - {s.strftime("%H:%M") for s in slots} - failed.keys()
         if unconfirmed:
             runtime += "未确认正常收尾 " + "、".join(sorted(unconfirmed)) + "，"
         try:
-            if slots:
+            if slots or failed:
                 runtime += f"预算计时约 {daily_seconds(events, cutoff) / 60:.0f}/90 分钟，"
         except (DevelopmentError, KeyError, TypeError, ValueError, AttributeError):
             runtime += "用时待核实，"

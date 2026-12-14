@@ -28,7 +28,7 @@ def setup(tmp_path, monkeypatch, c):
     monkeypatch.setattr(cycle, "ROOT", tmp_path)
     monkeypatch.setattr(cycle, "assert_trusted_checkout", lambda client: "a" * 40)
     monkeypatch.setattr(cycle, "snapshot", lambda *a: {"tasks": [], "next_action": None})
-    def finish(client, outcome):
+    def finish(client, outcome, *, events=None):
         event = {"event": "run_finished", "run_id": client.run_id, "outcome": outcome}
         client.append(event);return event
     monkeypatch.setattr(cycle, "finish_run", finish)
@@ -71,6 +71,22 @@ def test_split_evening_release_failure_never_dispatches_early_digest(tmp_path, m
     result = finalize_run(c, "no_eligible_task")
     assert not result["finished"] and not c.calls
     assert [r["event"] for r in c.rows] == ["run_outcome"]
+    setup(tmp_path / "recovery", monkeypatch, c)
+    recovered = finalize_run(c, "no_eligible_task")
+    assert recovered["finished"] and len(c.calls) == 1
+    assert [r["event"] for r in c.rows] == ["run_outcome", "run_finished"]
+
+
+def test_budget_exhausted_evening_releases_then_dispatches_with_remaining_time(tmp_path, monkeypatch):
+    c = Client()
+    setup(tmp_path, monkeypatch, c)
+    c.run_started.update(event="run_started", lane="fault", slot="21:30", deadline="2099-12-14T21:55:00+08:00")
+    c.rows.append(c.run_started)
+    c.budget.remaining = lambda: 80
+    result = finalize_run(c, "budget_exhausted", quick=True)
+    assert result["finished"] and c.rows[-1]["event"] == "run_finished"
+    assert c.rows[-1]["outcome"] == "budget_exhausted"
+    assert len(c.calls) == 1 and "notification_only=true" in c.calls[0]
 
 
 def test_failed_health_sync_generates_formal_daily_before_finish(tmp_path, monkeypatch):

@@ -615,14 +615,11 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
             else:
                 published = publish_outcome(client, result, notification, events=formal_events)
             context["formal_report"] = True
-            if result["trigger"] == "schedule" and published.get("request_dispatch", True) and (not quick or client.budget.remaining() > 120):
-                if published.get("daily_after_finish"):
-                    dispatch_after_finish = True
-                    context["notification_dispatch"] = "pending_cloud_outbox"
-                else:
-                    dispatch()
-            elif result["trigger"] == "schedule" and published.get("request_dispatch", True):
+            if result["trigger"] == "schedule" and published.get("request_dispatch", True):
                 context["notification_dispatch"] = "pending_cloud_outbox"
+                dispatch_after_finish = published.get("daily_after_finish", False)
+                if not dispatch_after_finish and (not quick or client.budget.remaining() > 120):
+                    dispatch()
         except (DevelopmentError, OSError, ValueError, KeyError) as exc:
             # 待发送记录若已写入，既有云端复盘会补偿；响应未知不能重发dispatch。
             context["reporting_error"] = type(exc).__name__
@@ -638,7 +635,8 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
                 context["finished"] = True
             except (DevelopmentError, OSError, ValueError, KeyError) as exc:
                 context["finish_error"] = type(exc).__name__
-            if dispatch_after_finish and context["finished"] and client.budget.remaining() > 120:
+            # 租约已释放，无需再留出收尾两分钟。gh 仍受原预算截止限制。
+            if dispatch_after_finish and context["finished"] and client.budget.remaining() > 0:
                 try:
                     dispatch()
                 except (DevelopmentError, OSError, ValueError, KeyError) as exc:
@@ -660,22 +658,26 @@ def publish_outcome(client, result: dict, notification_factory, *, events: list[
         result = prior["result"]
     else:
         client.append({"event": "run_outcome", "key": key, "run_id": result["run_id"], "at": result["finished_at"], "result": result})
-    reminders_to_record = []
+    reminders = []
     for pending in result["pending_decisions"]:
         decision_key = f"decision:{pending['decision_id']}"
         if not any(e.get("key") == decision_key for e in events):
             client.append({**pending, "event": "decision_required", "key": decision_key})
         if pending["reminder_due"]:
             reminder_key = f"decision-reminder:{pending['decision_id']}:{pending['reminder_index']}"
-            if not any(e.get("key") == reminder_key for e in events):
-                reminders_to_record.append({"event": "decision_reminder", "key": reminder_key, "decision_id": pending["decision_id"],
-                                            "reminder_index": pending["reminder_index"], "at": result["finished_at"]})
+            reminders.append({"event": "decision_reminder", "key": reminder_key, "decision_id": pending["decision_id"],
+                              "reminder_index": pending["reminder_index"], "at": result["finished_at"]})
+    # 重放时提醒可能已登记。用不可变结果生成同一个告警键，只补写缺失的提醒记录。
+    recorded = {e.get("key") for e in events}
+    reminders_to_record = [r for r in reminders if r["key"] not in recorded]
     if result.get("trigger") != "schedule":
         # 手动协助不抢占正式日报名额，也不冒充计划提醒已入队。
         return result
     if result.get("lane") in LANES:
-        evening = result["slot"] == "21:30" and result["lane"] == "fault" and not prior
-        alert = escalation(result, reminders_to_record, notification_factory)
+        ended = any(e.get("event") in {"run_finished", "run_expired"} and e.get("run_id") == result["run_id"]
+                    for e in events)
+        evening = result["slot"] == "21:30" and result["lane"] == "fault" and not ended
+        alert = escalation(result, reminders, notification_factory)
         send_alert = bool(alert and not any(e.get("key") == alert["key"] for e in events))
         if send_alert:
             client.append(alert)

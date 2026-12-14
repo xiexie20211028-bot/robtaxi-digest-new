@@ -51,6 +51,10 @@ def test_single_daily_request_contains_both_lanes_and_product_hold():
     assert not publish_outcome(client, product, notification)["request_dispatch"]
     evening = result("21:30", events=client.events())
     assert publish_outcome(client, evening, notification)["request_dispatch"]
+    # 首次只保存了报告就中断，下次仍需在成功收尾后请求云端发送。
+    assert publish_outcome(client, evening, notification)["daily_after_finish"]
+    client.append({"event": "run_finished", "key": "end", "run_id": evening["run_id"],
+                   "outcome": "no_eligible_task", "at": evening["finished_at"]})
     assert not publish_outcome(client, evening, notification)["request_dispatch"]
     # 双入口不能先把未收尾的统计写死在通知里。
     assert not any(e["event"] == "notification_requested" for e in client.events())
@@ -155,6 +159,38 @@ def test_four_shifts_include_early_finish_and_budget_from_actual_ledger_times():
     request, = daily_requests(events, notification, now)
     assert all(v in request["text"] for v in ("正常收尾 3/3", "49/90 分钟", "连续正常调度 4/7"))
     assert not list(daily_requests(events + [request], notification, now))
+    for outcome, label in (("failed", "执行失败"), ("budget_exhausted", "预算耗尽")):
+        report = {**events[-2]["result"], "execution_outcome": outcome,
+                  "conclusion": "execution_failed" if outcome == "failed" else outcome}
+        interrupted = events[:-2] + [{"event": "task_claimed", "run_id": run_id, "key": "lease"},
+                                    {**events[-2], "result": report}]
+        finished = {**events[-1], "outcome": outcome, "at": "2026-12-14T21:40:00+08:00"}
+        at = now.replace(minute=41)
+        assert not list(daily_requests(interrupted + [finished], notification, at))
+        released = interrupted + [{"event": "task_released", "run_id": run_id, "claim_key": "lease"}]
+        assert not list(daily_requests(released, notification, at))
+        failed, = daily_requests(released + [finished], notification, at)
+        assert all(v in failed["text"] for v in ("正常收尾 2/3", "连续正常调度 0/7", "21:30 " + label))
+        assert "未确认正常收尾 21:30" not in failed["text"]
+        timeout, = daily_requests(released, notification, now.replace(minute=55))
+        assert "未确认正常收尾 21:30" in timeout["text"] and "连续正常调度 0/7" in timeout["text"]
+
+
+def test_replayed_failed_evening_with_due_decision_keeps_one_alert_and_one_reminder():
+    client = Ledger()
+    report = result("21:30")
+    report.update(execution_outcome="failed", conclusion="execution_failed",
+                  pending_decisions=[{"decision_id": "scope", "reason": "需要决定是否启用审核规则",
+                                      "reminder_due": True, "reminder_index": 1}])
+    for _ in range(2):
+        assert publish_outcome(client, report, notification)["daily_after_finish"]
+    client.append({"event": "run_finished", "key": "end", "run_id": report["run_id"],
+                   "outcome": "failed", "at": report["finished_at"]})
+    assert not publish_outcome(client, report, notification)["request_dispatch"]
+    for name in ("run_outcome", "decision_required", "decision_reminder", "notification_requested"):
+        assert sum(e["event"] == name for e in client.rows) == 1
+    alert, = requested_notifications(client.rows)
+    assert "执行中断" in alert["text"] and "需要决定是否启用审核规则" in alert["text"]
 
 
 def test_plans_are_not_code_or_online_delivery_and_next_steps_include_real_holds():
