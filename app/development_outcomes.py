@@ -763,8 +763,9 @@ def resolve_decision(client, decision_id: str, resolution: str, evidence: str) -
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["report", "resolve"], nargs="?", default="report")
+    parser.add_argument("action", choices=["report", "resolve", "ab-review"], nargs="?", default="report")
     parser.add_argument("--run-id", default=os.environ.get("CODEX_THREAD_ID", ""))
+    parser.add_argument("--summary", help="已授权的第 3、6、10 天验收总结 JSON")
     parser.add_argument("--decision")
     parser.add_argument("--health-sync")
     parser.add_argument("--decision-id")
@@ -778,6 +779,11 @@ def main() -> int:
         # 启用依赖#126；缺少通知批次时在写正式状态前停止，不能悄悄降级为静默。
         from .development_notifications import notification
         policy = load_policy();client = GitHub(policy)
+        if args.action == "ab-review":
+            from .development_notifications import submit_acceptance
+            assert_trusted_checkout(client)
+            print(json.dumps(submit_acceptance(client, args.summary), ensure_ascii=False))
+            return 0
         with repository_lock(policy["repository"]):
             initialize_run(client, policy, args.run_id)
             assert_trusted_checkout(client)

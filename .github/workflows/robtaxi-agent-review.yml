@@ -11,6 +11,10 @@ on:
         required: false
         type: boolean
         default: false
+      ab_review:
+        description: "仅限已批准的三次研发验收总结，须同时选择仅通知"
+        type: string
+        required: false
       review_date:
         description: "要完成次日回看的基准运行日 YYYY-MM-DD；默认昨日"
         required: false
@@ -45,19 +49,22 @@ jobs:
         run: pip install -r requirements.txt
       - name: Record heartbeat transition
         id: heartbeat
+        if: ${{ !inputs.ab_review }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -m app.development_cycle cloud-heartbeat --out artifacts-development/heartbeat.txt
       - name: Deliver pending development notifications independently
         id: delivery
-        if: ${{ always() && steps.heartbeat.outcome != 'skipped' }}
+        if: ${{ always() && (steps.heartbeat.outcome != 'skipped' || inputs.ab_review != '') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
-          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+          AB_REVIEW: ${{ inputs.ab_review }}
+          NOTIFICATION_ONLY: ${{ inputs.notification_only }}
+          WECOM_WEBHOOK_URL: ${{ !inputs.ab_review && secrets.WECOM_WEBHOOK_URL || '' }}
         run: python -m app.development_notifications --out artifacts-development/notifications.json
       - name: Preserve development notification evidence
         if: ${{ always() }}
@@ -67,11 +74,11 @@ jobs:
           retention-days: 35
           path: artifacts-development
       - name: Require successful notification checks
-        if: ${{ always() && (steps.heartbeat.outcome != 'success' || steps.delivery.outcome != 'success') }}
+        if: ${{ always() && ((!inputs.ab_review && steps.heartbeat.outcome != 'success') || steps.delivery.outcome != 'success') }}
         run: exit 1
 
   review:
-    if: ${{ inputs.notification_only != true }}
+    if: ${{ inputs.notification_only != true && !inputs.ab_review }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
