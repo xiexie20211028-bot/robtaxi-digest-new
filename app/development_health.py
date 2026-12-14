@@ -10,30 +10,33 @@ from types import SimpleNamespace
 
 from .development_policy import require, digest
 from .development_production import pages, artifact_json, WORKFLOW
+from .development_timing import backfill_timing, production_timing, scheduled_time
 from .health_evidence import matches_production
 from .health_loop import evaluate_health_loop
 
 REVIEW_WORKFLOW = "robtaxi-agent-review.yml"
 
 
-def latest_normal_run(client) -> list[dict]:
+def latest_normal_run(client, *, include_active=False) -> list[dict]:
     """GitHub 的 workflow runs 按创建时间倒序，前台只读取最新正常运行及其归档。"""
     prefix = f"repos/{client.repo}/actions/workflows"
     definition = client.api(f"{prefix}/{WORKFLOW}")
     require(definition.get("path") == f".github/workflows/{WORKFLOW}", "证据工作流身份不符")
-    data = client.api(f"{prefix}/{definition['id']}/runs?branch=main&event=schedule&status=completed&per_page=1")
+    status = "" if include_active else "&status=completed"
+    data = client.api(f"{prefix}/{definition['id']}/runs?branch=main&event=schedule{status}&per_page=1")
     rows = data.get("workflow_runs")
     require(isinstance(rows, list) and len(rows) <= 1, "最新生产运行目录不可信")
     if rows:
         run = rows[0]
         require(run.get("workflow_id") == definition["id"] and run.get("head_branch") == "main"
-                and run.get("event") == "schedule" and run.get("status") == "completed", "最新生产身份不可信")
+                and run.get("event") == "schedule" and (include_active or run.get("status") == "completed"), "最新生产身份不可信")
     return rows
 
 
-def missed_sources(client, consumed):
+def missed_sources(client, consumed, latest=None):
     """从最近一次连续消费点向后补。按生产顺序写，绝不以最新报告跳过中间运行。"""
-    latest = latest_normal_run(client)
+    if latest is None:
+        latest = latest_normal_run(client)
     if not latest or not consumed:
         return latest
     # 用上次已完整保存的生产日期过滤 GitHub 查询，日期留一天北京时间边界。
@@ -139,8 +142,19 @@ def sync_health(client, policy: dict, directory: Path, *, apply: bool = False, p
                 and e.get("production_date") and e.get("global_state_valid") is True}
     checkpoint("读取生产运行目录")
     maintenance_deadline = time.monotonic() + 300
-    if phase == "current" and getattr(client, "lane", "legacy") == "fault":
-        sources = missed_sources(client, consumed)
+    observe = phase == "current" and getattr(client, "lane", "legacy") == "fault"
+    if observe:
+        # 今日调度可能还在排队，故障接续仍按已完成的正式运行处理，两者不能混用。
+        latest = latest_normal_run(client, include_active=True)
+        newest = latest[0] if latest else {}
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows" / WORKFLOW).read_text()
+        observed_at = datetime.now(timezone.utc)
+        scheduled = scheduled_time(workflow, observed_at)
+        result["development_run_id"] = client.run_id
+        result["production_timing"] = production_timing(scheduled, newest, observed_at=observed_at)
+        checkpoint("核对当前生产进度")
+        completed = latest if not latest or newest["status"] == "completed" else None
+        sources = missed_sources(client, consumed, completed)
     else:
         sources = latest_normal_run(client) if phase == "current" else normal_runs(client, WORKFLOW)
 
@@ -212,6 +226,14 @@ def sync_health(client, policy: dict, directory: Path, *, apply: bool = False, p
             if (previous and saved.get("source_complete") is True and saved.get("development_run_id") == client.run_id
                     and decision.get("run_evidence", {}).get("commit_sha") == run["head_sha"]
                     and saved.get("decision_digest") == digest(decision) == previous["decision_digest"]):
+                if observe and run is newest:
+                    cached = next((e["production_timing"] for e in reversed(events)
+                                   if e.get("event") == "source_report_consumed"
+                                   and e.get("production_timing", {}).get("production_run_id") == str(run["id"])
+                                   and e["production_timing"].get("attempt") == run["run_attempt"]
+                                   and e["production_timing"].get("scheduled_at") == scheduled.isoformat()), None)
+                    if cached:
+                        result["production_timing"] = cached
                 row.update(source_status="synced", source_complete=True, decision=str(out / "decision.json"),
                            receipt=str(out / "health-sync.json"))
                 continue
@@ -232,6 +254,12 @@ def sync_health(client, policy: dict, directory: Path, *, apply: bool = False, p
                 continue
         checkpoint('下载来源产物', run)
         health, report = source_inputs(client, run)
+        if observe and run is newest:
+            timing = production_timing(scheduled, run, health=health or {}, report=report, client=client,
+                                       observed_at=observed_at)
+            result["production_timing"] = timing
+            if timing["production_run_id"] == str(run["id"]):
+                row["production_timing"] = timing
         if health is None:
             names = {f"{prefix}-{run['id']}-{run['run_attempt']}" for prefix in ("robtaxi-notify", "robtaxi-health")}
             expired = any(a.get("expired") and a.get("name") in names for a in run.get("_artifacts", []))
@@ -245,9 +273,12 @@ def sync_health(client, policy: dict, directory: Path, *, apply: bool = False, p
         if apply and row['source_complete'] and not proof:
             receipt = json.loads(Path(row['receipt']).read_text())
             if receipt.get('global_state_valid') is True:
+                if observe and not row.get("production_timing"):
+                    row["production_timing"] = backfill_timing(client, run, health, report)
                 client.append({'event': 'source_report_consumed', 'key': f"source-consumed:{run['id']}:{run['run_attempt']}",
                     'production_run_id': str(run['id']), 'attempt': run['run_attempt'], 'run_id': client.run_id,
                     'production_date': health['date_bj'], 'global_state_valid': True,
+                    **({"production_timing": row["production_timing"]} if row.get("production_timing") else {}),
                     'decision_digest': receipt['decision_digest'], 'at': datetime.now(timezone.utc).isoformat()})
         checkpoint('已处理来源', run)
 

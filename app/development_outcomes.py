@@ -11,6 +11,7 @@ import re
 from .development_budget import pending_deliveries, verification_matches
 from .development_digest import LANES, daily_requests, escalation, render_digest, schedule_streak, track_stalls
 from .development_policy import DevelopmentError, digest, production_status, require, timestamp
+from .development_timing import scheduled_time
 
 BEIJING = timezone(timedelta(hours=8))
 SCHEMA = "robtaxi-development-outcome-v1"
@@ -158,14 +159,9 @@ def progress_evidence(tasks: list[dict], events: list[dict], run_started: dict, 
 
 
 def production_deadline(workflow: str, now: datetime) -> datetime:
-    schedules = re.findall(r"cron:\s*[\"'](\d+)\s+(\d+)\s+\*\s+\*\s+\*[\"']", workflow)
-    require(len(schedules) == 1, "生产计划不是单一每日时间，不能猜测证据截止时间")
-    minute, hour = map(int, schedules[0])
-    require(0 <= minute < 60 and 0 <= hour < 24, "生产计划时间无效")
-    local = now.astimezone(BEIJING)
-    scheduled = datetime.combine(local.date(), datetime.min.time(), BEIJING)
-    utc_clock = datetime(2000, 1, 1, hour, minute, tzinfo=timezone.utc).astimezone(BEIJING)
-    return scheduled.replace(hour=utc_clock.hour, minute=utc_clock.minute) + timedelta(hours=2)
+    scheduled = scheduled_time(workflow, now)
+    # 08:47 错峰不能提前 11:00 的逾期判定。保留迟于 09:00 的自定义计划原有两小时宽限。
+    return max(scheduled.replace(hour=11, minute=0), scheduled + timedelta(hours=2))
 
 
 def task_versions(tasks: list[dict]) -> dict:
@@ -265,6 +261,12 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
     partial = partial or (source_complete and not complete)
     deadline = production_deadline(workflow, now) if lane != "product" else None
     current_data = decision.get("date_bj") == day and decision.get("run_evidence", {}).get("event_name") == "schedule"
+    timing = state.get("production_timing") if lane == "fault" else None
+    if timing:
+        # 诊断时间不能成为健康证明，尤其不能把昨日回执当作今日已无故障。
+        current_data = (current_data and str(decision.get("run_id")) == timing.get("production_run_id")
+                        and decision["run_evidence"].get("attempt", 1) == timing.get("attempt")
+                        and timing.get("status") in {"published_abnormal", "healthy", "not_published"})
     evidence_status = "current" if current_data else "waiting" if deadline and now < deadline else "overdue"
     recovered = {} if lane == "product" else state.get("health_context") or recover_incidents(events, receipt.get("official_state"))
     known = dict(recovered.get("incidents", {}))
@@ -359,7 +361,7 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
             "production_commit": decision.get("run_evidence", {}).get("commit_sha"), "production_deadline": deadline.isoformat() if deadline else None,
             "health_severity": severity, "active_incidents": [{"key": r.get("incident_key"), "severity": r.get("severity")} for r in active],
             "health_evidence_status": "current" if current_data and source_complete else "last_known" if active else "unknown",
-            "incident_count_known": bool(complete or recovered.get("complete")),
+            "incident_count_known": (lane != "fault" or current_data) and bool(complete or recovered.get("complete")),
             "health_evidence_origins": recovered.get("origins", {}),
             "source_inspection": "complete" if source_complete else "partial" if partial else "incomplete",
             "business_review": review_status or {"status": "unknown"},
@@ -374,6 +376,8 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
             "next_action": state.get("next_action"), "excluded": state.get("excluded", []),
             "pending_decisions": pending, "stalled_count": stalled_count, "task_versions": versions,
             "notification_receipts": list(receipts.values())}
+    if timing:
+        result["production_timing"] = timing
     if lane in LANES:
         holds = {e["key"]: {"issue": task["number"], "reason": e["reason"]} for task in tasks
                  for e in task["events"] if lane == "product" and e.get("event") == "intake_hold"
@@ -547,6 +551,11 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
                         and "<!-- release-approval-" in r.get("body", "") and str(pr.get("headRefOid", "missing")) in r["body"] for r in comments)
                 except (DevelopmentError, OSError, ValueError, KeyError):
                     task["manual_merge_verified"] = False
+        if client.run_started.get("lane") == "fault":
+            progress = optional_json(None, "health/progress.json")
+            if (progress.get("phase") == "current" and progress.get("development_run_id") == client.run_id
+                    and isinstance(progress.get("production_timing"), dict)):
+                state["production_timing"] = progress["production_timing"]
         state["budget_seconds_remaining"] = max(0, client.budget.remaining())
         result = build_outcome(policy=client.policy, state=state, decision=decision, receipt=receipt,
             events=events, run_started=client.run_started, now=datetime.now(timezone.utc),
@@ -555,7 +564,7 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
             trigger=trigger, pilot_task=pilot)
         if quick and cached_state is None:
             result.update(progress_inventory_complete=False, eligible=None, stalled_count=None)
-            if not receipt:
+            if not receipt and not result.get("production_timing"):
                 result["evidence_status"] = "unchecked"
         if outcome == "budget_exhausted":
             result["conclusion"] = "budget_exhausted"

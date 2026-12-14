@@ -42,7 +42,7 @@
 
 - `hybrid_domestic` 双路正式供稿：完整 legacy 信源与国内 Agent 已核验事件合并去重；海外由 legacy 提供。
 - 三端条目显示“Agent 研究 / Legacy 采集 / 共同发现”；三类数量互斥，原媒体或官方机构另列为来源，统一 AI 摘要不改变发现路线。
-- 主工作流北京时间 09:00 开始调度 Agent 和 legacy，完成后合并、部署并通知；09:00 是计划启动时间，不是保证送达时间。独立 Agent 工作流只保留手动入口。
+- 主工作流北京时间 08:47 开始调度 Agent 和 legacy，完成后合并、部署并通知。计划时间不保证准时送达。独立 Agent 工作流只保留手动入口。
 - 当日 Agent 未完成就使用可用 legacy；部分完成只采用已完整核验事件。legacy 失败但 Agent 有合格事件时发布可用内容并提示海外覆盖可能缺失。两路均失败保留上一期并提示更新失败，不冒充当天日报。
 - 已正式上线，无需等待影子观察期或旧接管门槛。历史质量问题与未通过的门槛仍如实保留，不因上线或文档更新变成通过。
 
@@ -63,7 +63,7 @@
 - 统计窗口固定为北京时间前一自然日：`[D-1 00:00:00, D 00:00:00)`（左闭右开）。
 - `hybrid_domestic`、`agent_domestic` 和 `optimized` profile 允许补录 72 小时内首次发现的重要内容，每日最多 2 条并标记“补录”。
 - `published_at` 缺失或不可解析一律淘汰。
-- 主简报每天北京时间 `09:00` 启动双路任务；optimized shadow 和自动复盘分别在 `09:30`、`10:30` 运行，它们不构成双路上线等待条件。
+- 主简报每天北京时间 `08:47` 启动双路任务；optimized shadow 和自动复盘分别在 `09:30`、`10:30` 运行，它们不构成双路上线等待条件。
 - 只覆盖 Robotaxi、L3/L4 乘用车、直接绑定这些项目的核心供应链和监管安全；排除 Robotruck、Robovan、矿区/港口无人车及普通 L2/L2+ 营销新闻。
 - P0 为监管、数据集、公告、IR 和企业正式发布；X/公众号只作为 P1 线索发现，不是生产必需依赖。
 - 当前 `hybrid_domestic` 保留完整 legacy 信源；只保留 9 个国内监管入口的 `agent_domestic` 是历史单路方案，不是当前生产目标。
@@ -215,7 +215,7 @@ python3 ./scripts/robtaxi_digest.py --profile agent_domestic --date "$DATE_BJ" -
 ## GitHub Actions（生产）
 工作流：`./.github/workflows/robtaxi-digest-pages.yml`
 
-- 定时：`0 1 * * *`（UTC），即北京时间 `09:00`
+- 定时：`47 0 * * *`（UTC），即北京时间 `08:47`，每日一次。目标是 09:30 前取得当天自检，11:00 仍未取得才标逾期。
 - 链路：`Agent 研究 + legacy fetch -> 同次运行工件校验 -> import_events -> parse -> filter_relevance -> enrich -> summarize -> editorial_digest -> render -> deploy -> notify -> finalize_notify -> self_check -> health_issue`
 - 手动触发默认不推送，`send_notify=true` 才推送
 - 同一北京日期按渠道查询保留 35 天的 GitHub artifact 锁；只有渠道明确返回 `sent=true` 才写锁，避免重跑重复推送
