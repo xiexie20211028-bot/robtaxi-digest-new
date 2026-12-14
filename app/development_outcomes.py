@@ -9,13 +9,47 @@ from pathlib import Path
 import re
 
 from .development_budget import pending_deliveries, verification_matches
-from .development_digest import LANES, daily_requests, escalation, render_digest, schedule_streak, track_stalls
+from .development_digest import LANES, escalation, render_digest, schedule_streak, track_stalls
 from .development_policy import DevelopmentError, digest, production_status, require, timestamp
 from .development_timing import scheduled_time
 
 BEIJING = timezone(timedelta(hours=8))
 SCHEMA = "robtaxi-development-outcome-v1"
 PROGRESS_STAGES = {"planned", "code_changed", "tests_passed", "pr_created"}
+
+
+def _digest_titles(tasks, changed):
+    """优先显示新闻来源所属企业。来源台账不完整时仍保留可读的任务摘要。"""
+    titles, names = {}, {}
+    if any(task.get("health_source") for task in tasks if task["number"] in changed):
+        try:
+            data = json.loads((Path(__file__).resolve().parents[1] / "sources.json").read_text())
+            companies = {c["id"]: c["name"] for c in data["companies"]}
+            names = {s["id"]: companies.get(s.get("source_company_id")) or s["name"] for s in data["sources"]}
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            pass
+    for task in tasks:
+        if task["number"] not in changed or not task.get("title"):
+            continue
+        title = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", task["title"])
+        company = names.get(task.get("health_source"))
+        if company:
+            title = f"{company} 新闻来源"
+        titles[str(task["number"])] = title if len(title) <= 40 else title[:39] + "…"
+    return titles
+
+
+def _hold_detail(task, reserved):
+    contract = task.get("contract") or {}
+    if "automation_policy" in reserved:
+        paths = contract.get("allowed_paths", [])
+        if ".github/workflows/robtaxi-pr-checks.yml" in paths:
+            return "是否将代码质量检查设为强制要求"
+        if any(path.startswith("requirements") for path in paths):
+            return "是否允许调整依赖版本和自动运行配置"
+        if "app/self_check.py" in paths:
+            return "是否允许改动健康自检程序"
+    return (task.get("hold_reason") or str(reserved[0]))[:60]
 
 
 def evidence_order(origin: dict, previous: dict) -> int:
@@ -144,8 +178,16 @@ def progress_evidence(tasks: list[dict], events: list[dict], run_started: dict, 
             token = identity(e)
             if valid and token not in seen and token not in old:
                 seen.add(token)
+                detail = {}
+                if kind == "review":
+                    detail["verdict"] = e.get("verdict")
+                if kind == "checkpoint" and e.get("stage") == "tests_passed":
+                    # 只提取明确写出的全量通过数，不把定向测试相加或透传日志。
+                    passed = re.search(r"全量\s*([1-9]\d{0,5})\s*项通过", str(e.get("summary", "")))
+                    if passed:
+                        detail["tests_passed"] = int(passed[1])
                 records.append({"issue": number, "type": mode, "stage": e.get("stage") or kind, "online": online,
-                    "key": e.get("key"), "head_sha": e.get("head_sha"), "merge_sha": e.get("merge_sha"),
+                    **detail, "key": e.get("key"), "head_sha": e.get("head_sha"), "merge_sha": e.get("merge_sha"),
                     "contract_digest": contract_digest, "at": at, "url": e.get("_comment_url")})
         pr = task.get("awaiting_production") or {}
         merged_at = pr.get("mergedAt")
@@ -379,17 +421,36 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
     if timing:
         result["production_timing"] = timing
     if lane in LANES:
-        holds = {e["key"]: {"issue": task["number"], "reason": e["reason"]} for task in tasks
-                 for e in task["events"] if lane == "product" and e.get("event") == "intake_hold"
+        holds = {e["issue"]: e["reason"] for task in tasks for e in task["events"]
+                 if lane == "product" and e.get("event") == "intake_hold"
                  and e.get("run_id") == run_id and e.get("issue") == task["number"]}
+        prepared = {e["issue"] for task in tasks for e in task["events"]
+                    if e.get("event") == "intake_ready" and e.get("run_id") == run_id
+                    and e.get("issue") == task["number"]}
+        paused, replans = set(), {}
+        for task in tasks:
+            number = task["number"]
+            if task.get("state") == "CLOSED" or task.get("status") in {"已完成", "已取消"}:
+                continue
+            if "automation:paused" in task.get("labels", []):
+                paused.add(number)
+                continue
+            reserved = (task.get("contract") or {}).get("reserved_decisions") or []
+            if task.get("hold_reason") or reserved:
+                holds[number] = _hold_detail(task, reserved)
+            elif task.get("replan_required"):
+                replans[number] = {"scope": "需核对修改范围", "dependencies": "需核实依赖",
+                                   "overlap": "需核实与故障修改的冲突"}.get(task.get("replan_cause"))
         requeued = {e["issue"] for e in events if e.get("lane") == lane and e.get("run_id") == run_id
                     and e.get("event") in {"production_requeue", "historical_production_requeue"}}
         changed_issues = set(progress) | requeued
-        result.update(lane=lane, slot=run_started["slot"], result_revision=4, intake_holds=list(holds.values()),
+        result.update(lane=lane, slot=run_started["slot"], result_revision=4,
+                      intake_holds=[{"issue": n, "reason": reason} for n, reason in holds.items()],
+                      intake_ready=sorted(prepared), replan_issues=sorted(replans), paused=sorted(paused),
+                      replan_reasons={str(n): reason for n, reason in replans.items() if reason},
                       schedule_streak=schedule_streak(events, timestamp(run_started["at"])),
                       requeued=sorted(requeued),
-                      titles={str(t["number"]): t["title"][:26] for t in tasks
-                              if t.get("title") and t["number"] in changed_issues},
+                      titles=_digest_titles(tasks, changed_issues),
                       online_verified=sorted({e["issue"] for e in evidence if e.get("online")}),
                       new_faults=[key for key, row in decision.get("incidents", {}).items()
                                   if source_complete and current_data and decision.get("run_id") and row.get("occurrence_count") == 1
@@ -407,6 +468,8 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
                 result.update(conclusion="no_progress", advancement_reason="已选出需求，等待本轮进度证据")
             else:
                 result.update(conclusion="no_eligible_task", advancement_reason="当前没有可领取需求")
+        if holds:
+            result["requires_attention"] = True
         track_stalls(result, tasks, events, valid=valid_opportunity and trigger == "schedule"
                      and (lane == "product" or complete or partial)
                      and state.get("delivery_inventory_complete", True))
@@ -466,7 +529,7 @@ def render_outcome(result: dict) -> str:
 def finalize_run(client, outcome: str, *, decision_path: str | None = None, health_sync_path: str | None = None,
                  trigger: str | None = None, error: str | None = None, stop_reason: str | None = None,
                  quick: bool = False, cached_state: dict | None = None) -> dict:
-    """所有正式结束共用收尾：先本地现场，再日报待发送，最后释放整轮。"""
+    """先保存正式结果和告警。晚班确认释放后，才让云端据此汇总当日三个时段。"""
     from .development_cycle import ROOT, assert_trusted_checkout, finish_run, snapshot
     from .development_notifications import notification
     from .development_lease import require_exclusive_run, run_directory
@@ -488,6 +551,11 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
     trusted = False
     finished = {}
     formal_events = None
+    dispatch_after_finish = False
+    def dispatch():
+        client.gh("workflow", "run", "robtaxi-agent-review.yml", "--repo", client.policy["repository"],
+                  "--ref", "main", "-f", "notification_only=true")
+        context["notification_dispatch"] = "requested"
     try:
         # 过期、结束或不可信checkout只能保存本地现场，不能补造正式事件。
         client.budget.check()
@@ -589,12 +657,11 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
             else:
                 published = publish_outcome(client, result, notification, events=formal_events)
             context["formal_report"] = True
-            if result["trigger"] == "schedule" and published.get("request_dispatch", True) and (not quick or client.budget.remaining() > 120):
-                client.gh("workflow", "run", "robtaxi-agent-review.yml", "--repo", client.policy["repository"],
-                          "--ref", "main", "-f", "notification_only=true")
-                context["notification_dispatch"] = "requested"
-            elif result["trigger"] == "schedule" and published.get("request_dispatch", True):
+            if result["trigger"] == "schedule" and published.get("request_dispatch", True):
                 context["notification_dispatch"] = "pending_cloud_outbox"
+                dispatch_after_finish = published.get("daily_after_finish", False)
+                if not dispatch_after_finish and (not quick or client.budget.remaining() > 120):
+                    dispatch()
         except (DevelopmentError, OSError, ValueError, KeyError) as exc:
             # 待发送记录若已写入，既有云端复盘会补偿；响应未知不能重发dispatch。
             context["reporting_error"] = type(exc).__name__
@@ -610,6 +677,13 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
                 context["finished"] = True
             except (DevelopmentError, OSError, ValueError, KeyError) as exc:
                 context["finish_error"] = type(exc).__name__
+            # 租约已释放，无需再留出收尾两分钟。gh 仍受原预算截止限制。
+            if dispatch_after_finish and context["finished"] and client.budget.remaining() > 0:
+                try:
+                    dispatch()
+                except (DevelopmentError, OSError, ValueError, KeyError) as exc:
+                    # 已收尾的研发结论不可改写。云端仍可按原日期和渠道回执补偿。
+                    context["reporting_error"] = type(exc).__name__
         save_context()
     return {**finished, "run_id": client.run_id, "outcome": outcome, "finished": context["finished"],
             "local_only": not context["formal_report"], "reporting_complete": context["formal_report"],
@@ -617,7 +691,7 @@ def finalize_run(client, outcome: str, *, decision_path: str | None = None, heal
 
 
 def publish_outcome(client, result: dict, notification_factory, *, events: list[dict] | None = None) -> dict:
-    """先落正式结论，再生成稳定的每日请求；失败时可由下一次恢复。"""
+    """双入口的正式结论本身就是日报依据。晚班尚未释放时不能提前锁定日报正文。"""
     if events is None:
         events = client.events()
     key = f"run-outcome:{result['run_id']}"
@@ -626,32 +700,32 @@ def publish_outcome(client, result: dict, notification_factory, *, events: list[
         result = prior["result"]
     else:
         client.append({"event": "run_outcome", "key": key, "run_id": result["run_id"], "at": result["finished_at"], "result": result})
-    reminders_to_record = []
+    reminders = []
     for pending in result["pending_decisions"]:
         decision_key = f"decision:{pending['decision_id']}"
         if not any(e.get("key") == decision_key for e in events):
             client.append({**pending, "event": "decision_required", "key": decision_key})
         if pending["reminder_due"]:
             reminder_key = f"decision-reminder:{pending['decision_id']}:{pending['reminder_index']}"
-            if not any(e.get("key") == reminder_key for e in events):
-                reminders_to_record.append({"event": "decision_reminder", "key": reminder_key, "decision_id": pending["decision_id"],
-                                            "reminder_index": pending["reminder_index"], "at": result["finished_at"]})
+            reminders.append({"event": "decision_reminder", "key": reminder_key, "decision_id": pending["decision_id"],
+                              "reminder_index": pending["reminder_index"], "at": result["finished_at"]})
+    # 重放时提醒可能已登记。用不可变结果生成同一个告警键，只补写缺失的提醒记录。
+    recorded = {e.get("key") for e in events}
+    reminders_to_record = [r for r in reminders if r["key"] not in recorded]
     if result.get("trigger") != "schedule":
         # 手动协助不抢占正式日报名额，也不冒充计划提醒已入队。
         return result
     if result.get("lane") in LANES:
-        ledger = list(events)
-        if not prior:
-            ledger.append({"event": "run_outcome", "result": result})
-        requests = list(daily_requests(ledger, notification_factory, timestamp(result["finished_at"])))
-        alert = escalation(result, reminders_to_record, notification_factory)
-        if alert and not any(e.get("key") == alert["key"] for e in events):
-            requests.append(alert)
-        for request in requests:
-            client.append(request)
+        ended = any(e.get("event") in {"run_finished", "run_expired"} and e.get("run_id") == result["run_id"]
+                    for e in events)
+        evening = result["slot"] == "21:30" and result["lane"] == "fault" and not ended
+        alert = escalation(result, reminders, notification_factory)
+        send_alert = bool(alert and not any(e.get("key") == alert["key"] for e in events))
+        if send_alert:
+            client.append(alert)
         for reminder in reminders_to_record:
             client.append(reminder)
-        return {**result, "request_dispatch": bool(requests)}
+        return {**result, "daily_after_finish": evening, "request_dispatch": evening or send_alert}
     # 同日只生成第一条日报；当日后续严重变化使用独立异常事件。
     daily = notification_factory(f"daily:{result['day']}", render_outcome(result))
     if not any(e.get("key") == daily["key"] for e in events):

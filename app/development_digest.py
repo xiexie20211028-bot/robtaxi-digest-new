@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from .development_budget import BEIJING, SLOTS as WINDOWS
+from .development_budget import BEIJING, SLOTS as WINDOWS, daily_seconds
 from .development_policy import DevelopmentError, digest, timestamp
 
 
 LANES = {"fault": "故障修复", "product": "需求开发"}
 SLOTS = dict(sorted((f"{h:02d}:{m:02d}", lane) for lane, periods in WINDOWS.items() for h, m, _ in periods))
+NEXT_REVIEW = "等待下一天独立复核"
+NORMAL_WAITS = {NEXT_REVIEW, "保留原排期，尚未进入当前开发范围", "已交付，等待生产验收"}
 
 
 def _schedule_records(events: list[dict], now: datetime):
@@ -33,7 +35,7 @@ def _schedule_records(events: list[dict], now: datetime):
                     first = min(first or at, at)
         except (DevelopmentError, KeyError, TypeError, ValueError, AttributeError):
             continue
-    successes = {}
+    successes, failures = {}, {}
     for start, rows in starts.items():
         try:
             run, = rows
@@ -45,21 +47,25 @@ def _schedule_records(events: list[dict], now: datetime):
                     and e.get("key") not in released) for e in history)
                     or report["run_id"] != run["run_id"] or report["trigger"] != "schedule"
                     or (report["day"], report["slot"], report["lane"]) != (start.date().isoformat(), run["slot"], run["lane"])
-                    or report["started_at"] != run["at"] or report["execution_outcome"] != finish["outcome"]
-                    or finish["outcome"] not in {"progress", "waiting_production", "needs_approval", "no_eligible_task"}
+                    or report["started_at"] != run["at"]
                     or timestamp(finish["at"]) > now
                     or not timestamp(run["at"]) <= timestamp(report["finished_at"]) <= timestamp(finish["at"])
                     < timestamp(run["deadline"])):
                 continue
-            successes[start] = (run["run_id"], run["lane"], timestamp(finish["at"]))
+            # 失败也有正式结束时刻，必须及时报出，但不能增加连续成功或刷新健康心跳。
+            if finish["outcome"] in {"failed", "budget_exhausted"}:
+                failures[start] = "执行失败" if finish["outcome"] == "failed" else "预算耗尽"
+            elif (report["execution_outcome"] == finish["outcome"]
+                  and finish["outcome"] in {"progress", "waiting_production", "needs_approval", "no_eligible_task"}):
+                successes[start] = (run["run_id"], run["lane"], timestamp(finish["at"]))
         except (DevelopmentError, KeyError, TypeError, ValueError, AttributeError):
             continue
-    return first, successes
+    return first, successes, failures
 
 
 def split_heartbeat_transition(events: list[dict], now: datetime, hours: int = 36) -> dict | None:
     """分别检查定时运行是否正常收尾，绝不代替自检、生产恢复或业务验收。"""
-    first, successes = _schedule_records(events, now)
+    first, successes, _ = _schedule_records(events, now)
     if first is None:
         return None
     confirmed = {lane: max((at for _, key, at in successes.values() if key == lane), default=None)
@@ -77,18 +83,21 @@ def split_heartbeat_transition(events: list[dict], now: datetime, hours: int = 3
 
 
 def schedule_streak(events: list[dict], now: datetime) -> dict:
-    """倒查最近七个已经结束的计划时段，漏一场就中断，不用七条任意成功记录替代。"""
-    local = now.astimezone(BEIJING)
+    """正常提前收尾立即计入，未结束时段不预支成功，错过窗口则中断。"""
+    _, confirmed, failures = _schedule_records(events, now)
+    return _streak(confirmed, failures, now.astimezone(BEIJING))
+
+
+def _streak(confirmed: dict, failures: dict, local: datetime) -> dict:
     slots = []
     for offset in range(4):
         day = local - timedelta(days=offset)
         for periods in WINDOWS.values():
             for hour, minute, minutes in periods:
                 start = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                if start + timedelta(minutes=minutes) <= local:
+                if start in confirmed or start in failures or start + timedelta(minutes=minutes) <= local:
                     slots.append(start)
     expected = sorted(slots, reverse=True)[:7]
-    _, confirmed = _schedule_records(events, now)
     successes = []
     for start in expected:
         if start not in confirmed:
@@ -127,7 +136,11 @@ def track_stalls(result: dict, tasks: list[dict], events: list[dict], *, valid: 
                     or task.get("status") in {"已完成", "已取消"}):
                 counts.pop(key, None)
                 continue
-            if paused or task.get("type") == "Epic" or task.get("status") == "观察中":
+            if (paused or task.get("type") == "Epic" or task.get("status") == "观察中"
+                    or reasons.get(number) in NORMAL_WAITS or task.get("blocked_reason") in NORMAL_WAITS
+                    or task.get("hold_reason") or number in result["waiting_production"]
+                    or (task.get("awaiting_production") and not task.get("delivery_recovery"))
+                    or (task.get("target") in {"未来", "下周"} and task.get("status") in {"待办", "Inbox"})):
                 counts.pop(key, None)
                 continue
             if number in reasons or number == target:
@@ -158,76 +171,169 @@ def _blocked(result: dict) -> str:
     return "，".join(f"#{n} 连续{r['count']}次未推进，{r['reason'][:35]}" for n, r in items[:2])
 
 
-def render_digest(day: str, results: list[dict], *, single_run: bool = False, streak: dict | None = None) -> str:
-    """只用当日正式调度回执汇总。缺失时段显式标记，不把未验证合并写成已上线。"""
-    rows = sorted((r for r in results if r["day"] == day), key=lambda r: r["finished_at"])
-    lines = [f"Robotaxi 研发日报 · {day}" if not single_run else f"本次运行 · {day} {rows[0]['slot']}"]
-    holds = dict.fromkeys(f"#{h['issue']} {h['reason'][:60]}" for r in rows for h in r.get("intake_holds", []))
-    decisions = list(holds) + [p["reason"][:40] for p in rows[-1]["pending_decisions"]]
-    lines.append("需要你决定 " + ("、".join(decisions[:3]) or "无"))
-    if streak:
-        lines.append(f"截至 {streak['as_of']}，连续正常调度 {streak['count']}/7 次")
+def _lane_digest(lane: str, runs: list[dict], steps: list[str]) -> tuple[list[str], list[str]]:
+    """进展必须能追溯到正式动作，整理需求、代码改动、合并和线上验收分别计数。"""
+    last = runs[-1]
+    progress = [e for r in runs for e in r.get("progress_evidence", []) if e.get("type") == "automatic"]
+    planned = {e["issue"] for e in progress if e["stage"] in {"contract", "planned"}}
+    planned.update(n for r in runs for n in r.get("intake_ready", []))
+    coded = {n for r in runs for n in r.get("developed_issues", [])}
+    merged = {n for r in runs for n in r["merged_issues"]}
+    requeued = {n for r in runs for n in r.get("requeued", [])}
+    waiting = set(last["waiting_production"]) - requeued
+    verified = {n for r in runs for n in r["online_verified"]} - waiting - requeued
+    paused = set(last.get("paused", []))
+    review = {e["issue"] for e in last["excluded"] if e["reason"] == NEXT_REVIEW}
+    replans = set(last.get("replan_issues", []))
+    lines, details = [], []
+    if lane == "fault":
+        new = {key for r in runs for key in r.get("new_faults", [])}
+        if (last["source_inspection"] == "complete" and last["health_evidence_status"] == "current"
+                and last.get("production_date") == last["day"]):
+            active = [r for r in last["active_incidents"] if not str(r.get("key")).startswith("review:")]
+            count = len(active) if last["incident_count_known"] else "待核实"
+            status = f"故障新增 {len(new)} 项，仍在跟踪 {count} 项"
+        else:
+            status = "今日新增故障待核实"
+        if paused:
+            status += f"，按原决定暂停 {len(paused)} 项"
+    else:
+        status = f"整理需求 {len(planned)} 项，实际开发 {len(coded)} 项"
+    if last.get("progress_inventory_complete") is False:
+        status = "本轮进度清单未核实"
+    lines.append(f"{LANES[lane]}  {status}，自动合并 {len(merged)} 项，线上验收通过 {len(verified)} 项")
+    for label, numbers in (("线上验收通过", verified), ("已合并", merged), ("已修改代码", coded - merged - verified)):
+        if numbers:
+            details.append(label + " " + _numbers(numbers))
+    tested = {e["issue"]: e.get("tests_passed") for e in progress if e["stage"] == "tests_passed"}
+    for number, count in list(tested.items())[:2]:
+        lines.append(f"#{number} " + (f"{count} 项测试通过" if count else "测试通过"))
+    for stage, numbers in (
+        ("已提交审核", {e["issue"] for e in progress if e["stage"] == "pr_created"}),
+        ("独立审核通过", {e["issue"] for e in progress if e.get("verdict") == "approve"}),
+        ("审核退回", {e["issue"] for e in progress if e.get("verdict") == "changes_requested"}),
+        ("人工或外部合并", {e["issue"] for r in runs for e in r.get("manual_deliveries", [])}),
+        ("验收未通过，退回继续处理", requeued),
+        ("等待生产验证", waiting),
+    ):
+        if numbers:
+            lines.append(stage + " " + _numbers(numbers))
+    if review:
+        steps.append("明日独立审核 " + _numbers(review))
+    for number in sorted(replans)[:3]:
+        reason = last.get("replan_reasons", {}).get(str(number))
+        steps.append(f"修订 #{number} 开发方案" + (f"（{reason}）" if reason else ""))
+    carried = {e["issue"] for e in last["excluded"] if e["reason"] == "本轮已交回，下一轮沿原任务接续"}
+    carried -= review | replans | waiting | paused | merged | verified
+    if carried:
+        steps.append("沿原任务接续 " + _numbers(carried))
+    if requeued:
+        steps.append("继续修复 " + _numbers(requeued))
+    rejected = {e["issue"] for e in progress if e.get("verdict") == "changes_requested"} - merged - replans
+    if rejected:
+        steps.append("按审核意见修改 " + _numbers(rejected))
+    if waiting:
+        steps.append("核对生产结果 " + _numbers(waiting))
+    target = (last.get("next_action") or {}).get("issue")
+    if target and target not in review | replans | requeued | waiting | paused | carried:
+        steps.append(f"接续 #{target}")
+    if last.get("delivery_inventory_complete") is False:
+        lines.append("待验证清单尚未核实")
+    if last["conclusion"] in {"execution_failed", "budget_exhausted"}:
+        lines.append(f"{LANES[lane]}中断，等待下次接续")
+    blocked = _blocked(last)
+    if blocked:
+        lines.append(blocked)
+    titles = {k: v for r in runs for k, v in r.get("titles", {}).items()}
+    for n in sorted(verified | merged | requeued | coded | review | replans | set(tested))[:2]:
+        if titles.get(str(n)):
+            details.append(f"#{n} {titles[str(n)]}")
+    return lines, details
+
+
+def _news(last: dict) -> str:
+    timing = (last.get("production_timing") or {}).get("summary")
+    date = last.get("production_date")
+    known = date and date < last["day"] and last.get("source_inspection") == "complete"
+    if timing:
+        return timing + (f"，最近一次有效自检为 {date}" if known else "")
+    if last.get("source_inspection") == "complete" and last.get("health_evidence_status") == "current" and date == last["day"]:
+        return "已取得当天自检"
+    if known:
+        return f"尚未取得今天的自检，最近一次有效自检为 {date}"
+    return "当天自检结果待核实"
+
+
+def render_digest(day: str, results: list[dict], *, single_run: bool = False, streak: dict | None = None,
+                  runtime: str = "") -> str:
+    """当日摘要优先保留真实成果、待决策事项、运行证据和下轮动作。"""
+    rows = sorted((r for r in results if r["day"] == day), key=lambda r: timestamp(r["finished_at"]))
+    lines = [f"Robotaxi 研发日报｜{day}" if not single_run else f"本次运行 · {day} {rows[0]['slot']}"]
+    steps, details, decisions = [], [], []
+    compact = [lines[0]]
     for lane, label in LANES.items():
         runs = [r for r in rows if r["lane"] == lane]
         if not runs:
             if not single_run:
                 lines.append(f"{label} 本日缺少运行记录")
+                compact.append(lines[-1])
             continue
-        last = runs[-1]
-        merged = {n for r in runs for n in r["merged_issues"]}
-        verified = {n for r in runs for n in r["online_verified"]}
-        progressed = {n for r in runs for n in r["progress_issues"]} - merged - verified
-        requeued = {n for r in runs for n in r.get("requeued", [])}
-        waiting = set(last["waiting_production"]) - requeued
-        verified -= waiting | requeued
-        lines.append(f"{label}  线上验收通过 {_numbers(verified)}，合并 {_numbers(merged)}，其他进展 {_numbers(progressed)}")
-        titles = {k: v for r in runs for k, v in r.get("titles", {}).items()}
-        if titles:
-            lines.append("、".join(f"#{n} {title}" for n, title in list(titles.items())[:2]))
-        if requeued:
-            lines.append("验收未通过，退回继续处理 " + _numbers(requeued))
-        if lane == "fault":
-            new = {key for r in runs for key in r.get("new_faults", [])}
-            if last["source_inspection"] == "complete" and last["health_evidence_status"] == "current":
-                active = [r for r in last["active_incidents"] if not str(r.get("key")).startswith("review:")]
-                count = len(active) if last["incident_count_known"] else "待核实"
-                lines.append(f"故障新增 {len(new)} 项，仍在跟踪 {count}，最近自检日期 {last.get('production_date') or '待核实'}")
-            else:
-                lines.append("故障记录核对不完整")
-        if waiting:
-            lines.append("等待生产验证 " + _numbers(waiting))
-        if last.get("delivery_inventory_complete") is False:
-            lines.append("待验证清单尚未核实")
-        blocked = _blocked(last)
-        if blocked:
-            lines.append(blocked)
-        if last["conclusion"] == "execution_failed":
-            lines.append(f"{label}中断，等待下次接续")
+        summary, extra = _lane_digest(lane, runs, steps)
+        lines.extend(summary)
+        compact.append(summary[0])
+        details.extend(extra)
+        decisions.extend(f"#{h['issue']} {h['reason'][:45]}" for h in runs[-1].get("intake_holds", []))
+    tail = len(lines)
+    fault = next((r for r in reversed(rows) if r["lane"] == "fault"), None)
+    if fault:
+        lines.append("新闻生产  " + _news(fault))
+    decisions.extend(p["reason"][:40] for p in rows[-1]["pending_decisions"])
+    lines.append("需要你决定  " + ("、".join(dict.fromkeys(decisions))[:120] or "无"))
     missing = [slot for slot, lane in SLOTS.items() if not any(r["slot"] == slot and r["lane"] == lane for r in rows)]
     if missing and not single_run:
         lines.append("缺少回执 " + "、".join(missing))
+    if streak:
+        lines.append(f"运行情况  {runtime}截至 {streak['as_of']}，连续正常调度 {streak['count']}/7 次")
+    lines.append("下一步  " + ("，".join(steps) or "下轮核对新增事项和未完成任务"))
+    if len("\n".join(lines).encode()) > 1400:
+        # 保住两条执行结果、生产、决策和统计，过长时把逐项明细放在后面。
+        lines = compact + lines[tail:] + [line for line in lines[:tail] if line not in compact]
+    lines.extend(details)
     text = "\n".join(lines)
     if len(text.encode()) > 1400:
         text = text.encode()[:1395].decode("utf-8", errors="ignore") + "…"
     return text + "\nhttps://github.com/xiexie20211028-bot/robtaxi-digest-new/issues/100"
 
 
-def daily_requests(events: list[dict], factory, now: datetime):
-    """通常晚班收尾时入队。若晚班漏跑或写入中断，云端从已有正式结果补出相同日期键。"""
+def daily_requests(events: list[dict], factory, now: datetime, *, delivered=()):
+    """晚班释放后由云端汇总。漏跑或异常中断时，最早在窗口结束后补报。"""
     today = now.astimezone(BEIJING).date().isoformat()
     results = scheduled_results(events)
     requested = {e.get("event_id") for e in events if e.get("event") == "notification_requested"}
     for day in sorted({r["day"] for r in results}):
         event_id = f"daily:{day}"
-        if event_id in requested or day > today:
+        if event_id in requested or day > today or f"notification:{digest(event_id)}" in delivered:
             continue
         rows = [r for r in results if r["day"] == day]
         cutoff = min(now.astimezone(BEIJING), datetime.fromisoformat(day + "T23:59:59").replace(tzinfo=BEIJING))
-        streak = schedule_streak(events, cutoff)
-        if (day == today and not any(r["slot"] == "21:30" and r["lane"] == "fault" for r in rows)
-                and streak["as_of"] != day + " 21:30"):
+        _, complete, failures = _schedule_records(events, cutoff)
+        streak = _streak(complete, failures, cutoff)
+        if streak["as_of"] != day + " 21:30":
             continue
-        yield factory(event_id, render_digest(day, rows, streak=streak), at=max(r["finished_at"] for r in rows))
+        slots = [start for start in complete if start.date() == cutoff.date()]
+        failed = {s.strftime("%H:%M"): reason for s, reason in failures.items() if s.date() == cutoff.date()}
+        runtime = f"正常收尾 {len(slots)}/{len(SLOTS)} 个时段，"
+        runtime += "".join(f"{slot} {reason}，" for slot, reason in sorted(failed.items()))
+        unconfirmed = {r["slot"] for r in rows} - {s.strftime("%H:%M") for s in slots} - failed.keys()
+        if unconfirmed:
+            runtime += "未确认正常收尾 " + "、".join(sorted(unconfirmed)) + "，"
+        try:
+            if slots or failed:
+                runtime += f"预算计时约 {daily_seconds(events, cutoff) / 60:.0f}/90 分钟，"
+        except (DevelopmentError, KeyError, TypeError, ValueError, AttributeError):
+            runtime += "用时待核实，"
+        body = render_digest(day, rows, streak=streak, runtime=runtime)
+        yield factory(event_id, body, at=max(r["finished_at"] for r in rows))
 
 
 def escalation(result: dict, reminders: list[dict], factory) -> dict | None:

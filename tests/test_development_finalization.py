@@ -28,13 +28,65 @@ def setup(tmp_path, monkeypatch, c):
     monkeypatch.setattr(cycle, "ROOT", tmp_path)
     monkeypatch.setattr(cycle, "assert_trusted_checkout", lambda client: "a" * 40)
     monkeypatch.setattr(cycle, "snapshot", lambda *a: {"tasks": [], "next_action": None})
-    def finish(client, outcome):
+    def finish(client, outcome, *, events=None):
         event = {"event": "run_finished", "run_id": client.run_id, "outcome": outcome}
         client.append(event);return event
     monkeypatch.setattr(cycle, "finish_run", finish)
     workflows = tmp_path / ".github/workflows"; workflows.mkdir(parents=True)
     (workflows / "robtaxi-digest-pages.yml").write_text("schedule:\n - cron: '0 1 * * *'\n")
     return tmp_path / ".local/robtaxi-development/runs" / c.run_id
+
+
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_split_evening_dispatch_only_after_release_without_rewriting_outcome(tmp_path, monkeypatch, lost_response):
+    c = Client()
+    root = setup(tmp_path, monkeypatch, c)
+    c.run_started.update(lane="fault", slot="21:30")
+
+    def dispatch(*args):
+        assert c.rows[-1]["event"] == "run_finished"
+        assert "notification_only=true" in args
+        c.calls.append(args)
+        if lost_response:
+            raise DevelopmentError("通知派发结果未知")
+
+    c.gh = dispatch
+    result = finalize_run(c, "no_eligible_task")
+    assert [r["event"] for r in c.rows] == ["run_outcome", "run_finished"]
+    assert result["outcome"] == c.rows[-1]["outcome"] == "no_eligible_task"
+    assert len(c.calls) == 1 and bool(result["reporting_error"]) == lost_response
+    assert json.loads((root / "completion.json").read_text())["notification_dispatch"] == (
+        "pending_cloud_outbox" if lost_response else "requested")
+
+
+def test_split_evening_release_failure_never_dispatches_early_digest(tmp_path, monkeypatch):
+    c = Client()
+    setup(tmp_path, monkeypatch, c)
+    c.run_started.update(lane="fault", slot="21:30")
+
+    def interrupted(client, outcome):
+        raise DevelopmentError("收尾未确认")
+
+    monkeypatch.setattr(cycle, "finish_run", interrupted)
+    result = finalize_run(c, "no_eligible_task")
+    assert not result["finished"] and not c.calls
+    assert [r["event"] for r in c.rows] == ["run_outcome"]
+    setup(tmp_path / "recovery", monkeypatch, c)
+    recovered = finalize_run(c, "no_eligible_task")
+    assert recovered["finished"] and len(c.calls) == 1
+    assert [r["event"] for r in c.rows] == ["run_outcome", "run_finished"]
+
+
+def test_budget_exhausted_evening_releases_then_dispatches_with_remaining_time(tmp_path, monkeypatch):
+    c = Client()
+    setup(tmp_path, monkeypatch, c)
+    c.run_started.update(event="run_started", lane="fault", slot="21:30", deadline="2099-12-14T21:55:00+08:00")
+    c.rows.append(c.run_started)
+    c.budget.remaining = lambda: 80
+    result = finalize_run(c, "budget_exhausted", quick=True)
+    assert result["finished"] and c.rows[-1]["event"] == "run_finished"
+    assert c.rows[-1]["outcome"] == "budget_exhausted"
+    assert len(c.calls) == 1 and "notification_only=true" in c.calls[0]
 
 
 def test_failed_health_sync_generates_formal_daily_before_finish(tmp_path, monkeypatch):
