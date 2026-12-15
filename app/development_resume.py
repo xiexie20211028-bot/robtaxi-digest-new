@@ -61,9 +61,24 @@ def reserved_paths(client, queue, by_issue):
     return result
 
 
-def defer_conflicts(task, reserved):
+def defer_conflicts(task, reserved, *, client=None, revising=False):
+    """实际撞文件时故障优先。只在预留范围内相交则允许收窄方案。"""
     paths = (task.get("contract") or {}).get("allowed_paths", [])
-    for number, files in reserved.items():
-        if any(matches(path, paths) for path in files):
-            task["blocked_reason"] = f"同一文件优先修复故障 #{number}，保留需求进度"
+    conflicts = {path: n for n, files in reserved.items() for path in files if matches(path, paths)}
+    if not conflicts:
+        return
+    if client is None:
+        task["blocked_reason"] = f"同一文件优先修复故障 #{next(iter(conflicts.values()))}，保留需求进度"
+        return
+    if task.get("open_pr"):
+        pr = task["open_pr"]
+        rows = client.paginate(f"repos/{client.repo}/pulls/{pr['number']}/files?per_page=100")
+        actual = {row[k] for row in rows for k in ("filename", "previous_filename") if row.get(k)}
+        overlap = actual.intersection(path for files in reserved.values() for path in files)
+        if overlap or not actual or len(rows) >= 3000:
+            task["blocked_reason"] = "有实际文件冲突或变更清单不完整，故障优先"
             return
+        if not revising and not any(task.get(k) for k in ("changes_requested", "ci_failed", "refresh_required",
+                                                          "retest_required", "stale")):
+            return  # 只复核或交付已经证实互不相交的差异。
+    task["reserved_conflicts"] = conflicts

@@ -192,11 +192,15 @@ def select_tasks(tasks: list[dict], policy: dict) -> dict:
         if reason:
             excluded.append({"issue": task["number"], "reason": reason})
             continue
-        if task.get("stale") or task.get("repair_attempts", 0) >= policy["max_repair_attempts"]:
+        if task.get("replan_required") or task.get("stale") or task.get("repair_attempts", 0) >= policy["max_repair_attempts"]:
             planning.append(task)
             continue
         if any(task.get(k) for k in ("changes_requested", "ci_failed", "refresh_required", "retest_required")):
             candidates.append(task)
+            continue
+        if task.get("open_pr") and task.get("partial_dependencies"):
+            deps = "、".join(f"#{n}" for n in task["partial_dependencies"])
+            excluded.append({"issue": task["number"], "reason": f"草稿已保留，完整交付等待 {deps}"})
             continue
         if task.get("review_needed"):
             reviews.append(task)
@@ -226,12 +230,18 @@ def select_tasks(tasks: list[dict], policy: dict) -> dict:
     candidates.sort(key=lambda row: (urgent(row), row.get("priority", "P3"), row.get("status") != "开发中", *order(row)[2:]))
     deliveries.sort(key=order)
     reviews.sort(key=order)
-    planning.sort(key=order)
+    def plan_order(task):
+        if task.get("lane") == "product":
+            return 0 if task.get("replan_cause") == "scope" else 1 if task.get("contract") else 2
+        return 1
+
+    planning.sort(key=lambda t: (t.get("priority", "P3"), plan_order(t), *order(t)[2:]))
     selected_task = candidates[0] if candidates else None
     delivery = deliveries[0] if deliveries else None
     queue = [(t, kind, stage) for stage, (kind, group) in enumerate(
         (("review", reviews), ("delivery", deliveries), ("execute", candidates), ("plan", planning))) for t in group]
-    queue.sort(key=lambda row: (urgent(row[0]), row[0].get("priority", "P3"), row[2],
+    queue.sort(key=lambda row: (urgent(row[0]), row[0].get("lane") == "product" and row[1] == "plan",
+                               row[0].get("priority", "P3"), row[2], plan_order(row[0]) if row[1] == "plan" else 0,
                                row[0].get("status") != "开发中" if row[1] == "execute" else False,
                                *order(row[0])[2:]))
     next_action = {"kind": queue[0][1], "issue": queue[0][0]["number"]} if queue else None

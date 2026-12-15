@@ -137,6 +137,8 @@ def requested_notifications(events: list[dict]) -> list[dict]:
     requests = {}
     for event in events:
         if event.get("event") == "notification_requested":
+            if str(event.get("event_id", "")).startswith("ab-review:"):
+                continue  # 阶段复盘不走常规双渠道或历史补发。
             expected = notification(event.get("event_id", ""), "", at=event.get("at"))
             require(event.get("key") == expected["key"] and isinstance(event.get("text"), str), "通知请求格式错误")
             require(event["text"].startswith((HEADER, LEGACY_HEADER)) and len(event["text"].encode()) <= 1800, "通知正文无效")
@@ -153,20 +155,81 @@ def requested_notifications(events: list[dict]) -> list[dict]:
     return [r for r in requests.values() if not r["event_id"].startswith("heartbeat:") or r is latest_beat]
 
 
-def drain(client, *, sender=send_channel, sleep=time.sleep, monotonic=time.monotonic, budget_seconds=300) -> dict:
+# 本次验收只有三个节点。日期固定，不随唤醒次数或重跑顺延。
+REVIEW_DAYS = {"2026-12-18": 3, "2026-12-21": 6, "2026-12-25": 10}
+REVIEW_FIELDS = {"verdict": "一句话结论", "fault": "故障修复", "product": "需求开发",
+                 "block": "卡在哪里", "next": "下一步", "decision": "需要你决定"}
+
+
+def acceptance_message(raw: str, now: datetime) -> dict:
+    local = now.astimezone(timezone(timedelta(hours=8)))
+    day = REVIEW_DAYS.get(local.date().isoformat())
+    require(day and (local.hour, local.minute) >= (8, 15), "不在已批准的复盘发送日")
+    require(isinstance(raw, str) and 0 < len(raw) <= 1500, "缺少简短复盘")
+    data = json.loads(raw)
+    require(isinstance(data, dict) and set(data) == {"day", *REVIEW_FIELDS}
+            and type(data["day"]) is int and data["day"] == day, "复盘日期或字段不匹配")
+    lines = [f"Robotaxi 研发复盘｜第 {day} 天（12 月 15 日至 {local.day - 1} 日）"]
+    for key, label in REVIEW_FIELDS.items():
+        value = data[key]
+        require(isinstance(value, str) and 0 < len(value.strip()) <= 100 and value.isprintable()
+                and re.search(r"[\u4e00-\u9fff]", value)
+                and not re.search(r"(?i)https?[:/]|www\.|@|[<>]|webhook|token|secret|[a-z0-9_/-]{24,}", value),
+                "请只填写简短的中文结论，不放网址、原始日志或敏感信息")
+        lines.append(f"{label}  {value.strip()}")
+    return notification(f"ab-review:2026-12-15:{day}", "\n".join(lines), at=now.isoformat())
+
+
+def submit_acceptance(client, raw: str) -> dict:
+    """本地只可提交当日复盘，不写研发记录，不索取发送凭据。"""
+    request = acceptance_message(raw, datetime.now(timezone.utc))
+    key = request["key"]
+    for event in reversed(client.events()):
+        if (event.get("event") == "notification_receipt" and event.get("notification_key") == key
+                and event.get("channel") == "feishu"):
+            validate_receipt(event)
+            if event["status"] != "failed":
+                return {"notification_key": key, "feishu": event["status"]}
+            break
+    client.gh("workflow", "run", "robtaxi-agent-review.yml", "--repo", client.repo, "--ref", "main",
+              "--json", stdin=json.dumps({"notification_only": "true", "ab_review": raw}, ensure_ascii=False))
+    return {"notification_key": key, "feishu": "pending"}
+
+
+def cloud_acceptance(client, raw: str) -> dict:
+    require(os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and os.environ.get("GITHUB_REF") == "refs/heads/main"
+            and os.environ.get("GITHUB_REPOSITORY") == client.repo
+            and os.environ.get("GITHUB_ACTOR") == client.policy["project_owner"]
+            and os.environ.get("NOTIFICATION_ONLY") == "true", "复盘仅允许项目所有者从主分支单独派发")
+    return acceptance_message(raw, datetime.now(timezone.utc))
+
+
+def drain(client, *, sender=send_channel, sleep=time.sleep, monotonic=time.monotonic, budget_seconds=300,
+          ab_review="") -> dict:
     deadline = monotonic() + budget_seconds
     events = client.events()
     results = []
-    # 云端仅可写回执。若晚班未运行，从正式回执复原日报，仍按同一日期键去重。
-    recovered = list(daily_requests(events, notification, datetime.now(timezone.utc)))
-    for request in requested_notifications([*events, *recovered]):
+    receipts = {}
+    for event in events:
+        if event.get("event") == "notification_receipt":
+            validate_receipt(event)
+            receipts.setdefault(event["notification_key"], {})[event["channel"]] = event
+    if ab_review:
+        # 只处理本次授权的阶段总结，不顺带派发其他通知，也不为它补发企微。
+        requests = [cloud_acceptance(client, ab_review)]
+        channels = ("feishu",)
+    else:
+        delivered = {key for key, states in receipts.items()
+                     if all(states.get(c, {}).get("status") == "success" for c in CHANNELS)}
+        recovered = list(daily_requests(events, notification, datetime.now(timezone.utc), delivered=delivered))
+        requests = requested_notifications([*events, *recovered])
+        channels = CHANNELS
+    for request in requests:
         statuses = {}
-        for channel in CHANNELS:
-            history = [e for e in events if e.get("event") == "notification_receipt"
-                       and e.get("notification_key") == request["key"] and e.get("channel") == channel]
-            for event in history:
-                validate_receipt(event)
-            latest = history[-1] if history else {}
+        for channel in channels:
+            latest = receipts.get(request["key"], {}).get(channel, {})
             if latest.get("status") in {"success", "unknown"}:
                 statuses[channel] = latest["status"]
                 continue
@@ -213,13 +276,15 @@ def drain(client, *, sender=send_channel, sleep=time.sleep, monotonic=time.monot
                 else:
                     record("success")
                     break
-        aggregate = aggregate_notify_status(statuses.get("feishu", "failed"), statuses.get("wecom", "failed"), True)
+        aggregate = statuses["feishu"] if ab_review else aggregate_notify_status(
+            statuses.get("feishu", "failed"), statuses.get("wecom", "failed"), True)
         results.append({"key": request["key"], "channels": statuses, "status": aggregate})
     return {"schema_version": "robtaxi-development-notifications-v1", "results": results,
             "complete": all(r["status"] == "success" for r in results)}
 
 
 def enqueue(client, event_id: str, text: str) -> dict:
+    require(not str(event_id).startswith("ab-review:"), "阶段复盘不得通过普通通知入口发送")
     key = f"notification:{digest(event_id)}"
     previous = next((e for e in client.events() if e.get("key") == key), None)
     event = notification(event_id, text, at=previous.get("at") if previous else None)
@@ -255,7 +320,7 @@ def main() -> int:
                 result = {"complete": True, "queued": event["key"], "delivery": "pending"}
         else:
             require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == "refs/heads/main", "发送仅限主分支云端串行工作流")
-            result = drain(client)
+            result = drain(client, ab_review=os.environ.get("AB_REVIEW", ""))
     except (DevelopmentError, OSError, ValueError, KeyError) as exc:
         result = {"complete": False, "error_type": type(exc).__name__}
     output = Path(args.out)
