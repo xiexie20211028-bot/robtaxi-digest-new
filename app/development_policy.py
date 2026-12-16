@@ -107,28 +107,34 @@ def matches(path: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
 
 
-def validate_contract(contract: dict, issue: int | None = None) -> None:
+def validate_contract_fields(contract: dict) -> None:
+    """仅检查执行说明的字段格式，不判定任务归属或路径权限。"""
     require(isinstance(contract, dict) and contract.get("schema_version") == SCHEMA, "执行说明版本不支持")
     require(type(contract.get("issue")) is int and contract["issue"] > 0, "必须关联正式 Issue")
-    require(issue is None or contract["issue"] == issue, "执行说明主任务不匹配")
     require(type(contract.get("version")) is int and contract["version"] > 0, "方案版本无效")
-    require(bool(re.fullmatch(r"[0-9a-f]{40}", str(contract.get("base_sha", "")))), "缺少完整代码版本")
+    require(isinstance(contract.get("base_sha"), str) and re.fullmatch(r"[0-9a-f]{40}", contract["base_sha"]),
+            "缺少完整代码版本")
     for key in ("goal", "risk_reason"):
         require(isinstance(contract.get(key), str) and bool(contract[key].strip()), f"缺少 {key}")
     for key in ("acceptance", "allowed_paths", "relevant_paths", "tests", "rollback_conditions"):
         require(isinstance(contract.get(key), list) and bool(contract[key]) and all(isinstance(x, str) and x.strip() for x in contract[key]), f"缺少 {key}")
-    for path in contract["allowed_paths"] + contract["relevant_paths"]:
-        require(safe_path(path), "执行说明包含越界路径")
     require(contract.get("risk") in RISK_LEVELS, "风险等级无效")
     require(isinstance(contract.get("dependencies"), list) and all(type(x) is int and x > 0 for x in contract["dependencies"]), "依赖格式无效")
     require(isinstance(contract.get("reserved_decisions"), list), "缺少保留事项声明")
     production = contract.get("production", {})
-    require(production.get("kind") in {"none", "source", "task"}, "缺少生产验收方式")
+    require(isinstance(production, dict) and production.get("kind") in ("none", "source", "task"), "缺少生产验收方式")
     require(isinstance(production.get("checks"), list) and bool(production["checks"]), "缺少生产验证/免观察理由")
     if "required_runs" in production:
         require(type(production["required_runs"]) is int and production["required_runs"] >= 1, "连续生产次数无效")
     if production["kind"] == "source":
         require(bool(production.get("source_id")), "源恢复必须指定 source_id")
+
+
+def validate_contract(contract: dict, issue: int | None = None) -> None:
+    validate_contract_fields(contract)
+    require(issue is None or contract["issue"] == issue, "执行说明主任务不匹配")
+    for path in contract["allowed_paths"] + contract["relevant_paths"]:
+        require(safe_path(path), "执行说明包含越界路径")
 
 
 def check_fresh(contract: dict, changed_paths: list[str]) -> None:

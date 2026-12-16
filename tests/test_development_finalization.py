@@ -1,5 +1,5 @@
 """失败收尾必须留证据、报送或明确离线，并保持释放顺序。"""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -193,6 +193,167 @@ def test_explicit_failed_finish_has_failed_heading_even_without_exception(tmp_pa
     assert result["conclusion"] == "execution_failed" and result["requires_attention"]
     assert result["advancement_reason"] == "第二份报告没有完整回执"
     assert "研发执行失败" in (root / "daily.md").read_text().splitlines()[0]
+
+
+@pytest.fixture
+def checkpoint_cli(tmp_path, monkeypatch):
+    """从命令入口重放 #190。只替换正式状态存储、工作区和网络，保留原运行校验。"""
+    from app import development_outcomes
+    from types import SimpleNamespace
+
+    now = datetime.now(timezone.utc)
+    client = cycle.GitHub(cycle.load_policy())
+    run_id = "pony-review-run"
+    deadline = (now + timedelta(minutes=12)).isoformat()
+    contract = {"issue": 190}
+    review = {"head_sha": "6" * 40, "base_sha": "3" * 40, "contract_digest": digest(contract),
+              "verdict": "approve", "evidence": ["定向回归、固定输入及业务范围核验通过"]}
+    claim = {"event": "task_claimed", "issue": 190, "action": "review", "run_id": run_id,
+             "key": "claim-190", "contract_digest": digest(contract), "lease_until": deadline}
+    control = [{"event": "run_started", "run_id": run_id, "key": "run:" + run_id, "at": now.isoformat(),
+                "deadline": deadline, "policy_schema": client.policy["schema_version"]}, claim]
+    task = {"number": 190, "state": "OPEN", "contract": contract, "contract_digest": digest(contract),
+            "review_needed": True, "events": [], "open_pr": {"number": 191, "headRefOid": review["head_sha"],
+            "createdAt": (now - timedelta(days=1)).isoformat()}}
+    state = {"tasks": [task], "events": control, "main_sha": review["base_sha"]}
+    calls = []
+    monkeypatch.setattr(cycle, "ROOT", tmp_path)
+    monkeypatch.setattr(cycle, "repository_lock", lambda repo: nullcontext())
+    monkeypatch.setattr(cycle, "GitHub", lambda policy: client)
+    monkeypatch.setattr(client, "events", lambda: calls.append("read") or control)
+    monkeypatch.setattr(client, "append", lambda e, issue: task["events"].append(e))
+    monkeypatch.setattr(client, "label", lambda issue, label: calls.append(label))
+    monkeypatch.setattr(cycle, "assert_trusted_checkout", lambda c: state["main_sha"])
+    monkeypatch.setattr(cycle, "snapshot", lambda c, policy, issue: state)
+    monkeypatch.setattr(development_outcomes, "finalize_run", lambda c, outcome, **kw: calls.append(outcome))
+
+    def submit(payload, *opts):
+        path = tmp_path / "event.json"
+        path.write_text(payload if isinstance(payload, str) else json.dumps(payload))
+        monkeypatch.setattr("sys.argv", ["development_cycle", "checkpoint", "--issue", "190",
+                                        "--event", str(path), "--run-id", run_id, *opts])
+        return cycle.main()
+    return SimpleNamespace(submit=submit, client=client, calls=calls, control=control, task=task,
+                           review=review, run_id=run_id, deadline=deadline)
+
+
+def test_flat_review_then_corrected_in_same_run(checkpoint_cli, capsys):
+    case = checkpoint_cli
+    assert case.submit({"event": "review", **case.review}) == 3
+    assert "review" in capsys.readouterr().err
+    assert not case.calls and not case.task["events"]
+    fixed = {"event": "review", "review": case.review}
+    assert case.submit(fixed) == 0
+    assert case.client.run_started["deadline"] == case.deadline
+    assert case.calls == ["read", "review"]
+    assert case.task["events"][0]["run_id"] == case.run_id
+    assert case.task["events"][0]["claim_key"] == "claim-190"
+    assert case.submit(fixed) == 0
+    assert len(case.task["events"]) == 1
+    assert "failed" not in case.calls
+
+
+@pytest.mark.parametrize("bad", ["{", [], {"event": "contract"}, {"event": "checkpoint", "stage": []},
+                                 {"event": "run_failed", "stage": "blocked", "summary": "未说明 changed"},
+                                 {"event": "run_failed", "stage": "blocked", "summary": "原因错误",
+                                  "changed": False, "reason": {}},
+                                 {"event": "review", "review": {"verdict": "approve", "evidence": ["  "]}},
+                                 {"event": "review", "review": {"verdict": "changes_requested", "evidence": ["补测"]}}])
+def test_checkpoint_local_format_error_does_not_contact_github(checkpoint_cli, capsys, bad):
+    case = checkpoint_cli
+    assert case.submit(bad) == 3
+    error = json.loads(capsys.readouterr().err)
+    assert error["error"] == "invalid_checkpoint_input" and error["submitted"] is False
+    assert not case.calls and not case.task["events"]
+
+
+def test_checkpoint_check_only_never_submits_or_creates_receipt(checkpoint_cli, tmp_path, capsys):
+    case = checkpoint_cli
+    assert case.submit({"event": "review", "review": case.review}, "--check-only") == 0
+    assert json.loads(capsys.readouterr().out) == {"action": "checkpoint", "input_valid": True, "submitted": False}
+    assert not case.calls and not case.task["events"] and not (tmp_path / ".local").exists()
+
+
+def test_correcting_structure_preserves_negative_verdict(checkpoint_cli):
+    case = checkpoint_cli
+    review = dict(case.review, verdict="changes_requested", evidence=["未覆盖空页面，需要补测"])
+    assert case.submit({"event": "review", **review}) == 3
+    assert case.submit({"event": "review", "review": review}) == 0
+    assert case.task["events"][0]["verdict"] == "changes_requested"
+    assert case.calls == ["read", "planning"]
+
+
+def test_checkpoint_lock_rejection_precedes_local_correction(checkpoint_cli, monkeypatch, capsys):
+    def busy(repo):
+        raise DevelopmentError("已有研发调度运行")
+    monkeypatch.setattr(cycle, "repository_lock", busy)
+    assert checkpoint_cli.submit("{") == 1
+    assert "已有研发调度运行" in capsys.readouterr().err
+    assert not checkpoint_cli.calls and not checkpoint_cli.task["events"]
+
+
+def test_checkpoint_remote_read_denied_is_not_a_format_error(checkpoint_cli, monkeypatch, capsys):
+    case = checkpoint_cli
+    def denied():
+        raise PermissionError("无权读取正式记录")
+    monkeypatch.setattr(case.client, "events", denied)
+    assert case.submit({"event": "review", "review": case.review}) == 1
+    assert "STOP" in capsys.readouterr().err
+    assert not case.task["events"]
+
+
+def test_bad_contract_field_is_local_but_unsafe_path_is_a_hard_stop(checkpoint_cli, capsys):
+    case = checkpoint_cli
+    contract = {"schema_version": "robtaxi-execution-v1", "issue": 190, "version": 1,
+                "base_sha": case.review["base_sha"], "risk": "Medium", "risk_reason": "单一来源",
+                "goal": "恢复小马新闻抓取", "acceptance": ["连续两次健康"], "tests": ["定向测试"],
+                "relevant_paths": ["sources.json"], "allowed_paths": ["sources.json"],
+                "dependencies": [], "reserved_decisions": [], "rollback_conditions": ["样本回归失败"],
+                "production": {"kind": [], "source_id": "pony_news_structured", "checks": ["抓取非空"]}}
+    payload = {"event": "contract", "contract": contract}
+    assert case.submit(payload) == 3
+    assert not case.calls
+    contract["production"]["kind"] = "source"
+    contract["base_sha"] = int(case.review["base_sha"])
+    assert case.submit(payload) == 3
+    assert not case.calls
+    contract["base_sha"] = case.review["base_sha"]
+    contract["allowed_paths"] = ["../sources.json"]
+    assert case.submit(payload) == 1
+    assert "越界路径" in capsys.readouterr().err
+    assert case.calls == ["read", "failed"] and not case.task["events"]
+
+
+@pytest.mark.parametrize("stop", ["head_sha", "base_sha", "contract_digest", "paused", "same_day",
+                                  "finished", "expired", "other_owner", "unknown_write"])
+def test_corrected_checkpoint_cannot_bypass_formal_checks(checkpoint_cli, capsys, monkeypatch, stop):
+    case = checkpoint_cli
+    assert case.submit({"event": "review", **case.review}) == 3
+    capsys.readouterr()
+    now = datetime.now(timezone.utc)
+    if stop in case.review:
+        case.review[stop] = "f" * len(case.review[stop])
+    elif stop == "paused":
+        case.task["labels"] = ["automation:paused"]
+    elif stop == "same_day":
+        case.task["open_pr"]["createdAt"] = now.isoformat()
+    elif stop == "finished":
+        case.control.append({"event": "run_finished", "run_id": case.run_id})
+    elif stop == "expired":
+        case.control[0]["deadline"] = (now - timedelta(seconds=1)).isoformat()
+    elif stop == "other_owner":
+        case.control[1]["run_id"] = "other-run"
+    elif stop == "unknown_write":
+        def lost_reply(event, issue):
+            case.task["events"].append(event)
+            raise DevelopmentError("写入响应丢失")
+        monkeypatch.setattr(case.client, "append", lost_reply)
+    assert case.submit({"event": "review", "review": case.review}) == 1
+    assert "STOP" in capsys.readouterr().err
+    assert len(case.task["events"]) == (1 if stop == "unknown_write" else 0)
+    assert "review" not in case.calls
+    if stop != "finished":
+        assert case.calls.count("failed") == 1
 
 
 def test_project_read_limit_preserves_control_ledger_and_pending_delivery(tmp_path, monkeypatch):

@@ -18,6 +18,8 @@ plan 阶段阅读 .github/codex/robtaxi-acceptance.md。通用业务需求即使
 
 合并成功或主分支变化时，先 git fetch origin main --prune，在干净的独立控制工作区 git merge --ff-only origin/main。保留本轮 .local 和原 ID，核对新策略与截止后再 release、dispatch 或 finish。控制区有改动或无法快进时不得覆盖，保存现场。
 
-按手册保存 JSON 并运行 python3.11 -m app.development_cycle checkpoint --issue N --event FILE --run-id ID，再运行 python3.11 -m app.development_cycle release --issue N --stage 阶段 --run-id ID。实际改码验证失败用 run_failed、stage=blocked、changed=true、reason=tests_failed，网络或中断用 changed=false、reason=network 或 interrupted。公共失败按手册 finish，已自动收尾不再 finish。finished 时读取 completion.json，确认状态及飞书回执，未送达不得报成功。不要另发通知。
+按手册保存 JSON 并运行 python3.11 -m app.development_cycle checkpoint --issue N --event FILE --run-id ID。复核用 {"event":"review","review":{...}}，把 head_sha、base_sha、contract_digest、verdict、evidence 放在 review 内。命令会先自动做本地格式检查。仅当退出码为 3 且返回 invalid_checkpoint_input、submitted=false，原任务仍有效且时间充足时，按提示修正本地文件，沿用原 ID、原 Issue 重新提交。不要原样重试、改绑旧复核、释放或重新领取。无法纠正或进入收尾时间按手册收尾。已结束、并发拒绝、过期或写入结果不明时禁止重试。
+
+正式检查点成功后按实际阶段运行 python3.11 -m app.development_cycle release --issue N --stage 阶段 --run-id ID。实际改码验证失败用 run_failed、stage=blocked、changed=true、reason=tests_failed，网络或中断用 changed=false、reason=network 或 interrupted。公共失败按手册 finish，已自动收尾不再 finish。finished 时读取 completion.json，确认状态及飞书回执，未送达不得报成功。不要另发通知。
 
 不得手动触发生产、切换生产路线、调整密钥权限、删除重要数据、购买额外服务、增加外部推送、调整授权、降低验收门槛或停用信源。需要用户决定的事项保留原因，继续其余独立任务。
