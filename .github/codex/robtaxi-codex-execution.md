@@ -54,6 +54,14 @@ v3 的 dispatch 自动完成 claim，按时段和当日累计时间计算。然�
 - 使用 `Primary task: Fixes #N` 或需要生产观察时使用 `Primary task: Refs #N`，添加 `codex-development` 标签并将状态设为待验证。
 - 进度用 `checkpoint` 事件记录 planned、code_changed、tests_passed、pr_created、waiting_ci 或 blocked；摘要不得包含凭据、完整错误输出、提示词或模型思考。
 
+检查点命令会在访问 GitHub 前检查本地输入，只读取文件一次。复核示例（用实际版本和证据替换占位符）：
+
+```json
+{"event":"review","review":{"head_sha":"当前提交的40位值","base_sha":"主分支的40位值","contract_digest":"执行说明的64位摘要","verdict":"changes_requested","evidence":["实际检查结果和需要补充的证据"]}}
+```
+
+可加 `--check-only` 单独检查格式，返回 `submitted=false`，不产生正式回执。正式命令仅在退出码 3 且错误为 `invalid_checkpoint_input` 时表示本次输入尚未提交。在原任务仍有效、未进入收尾时间且没有待对账写入的情况下，修正文件后用原命令、原运行编号和原任务再提交，保持原截止时间。不得更换版本来套用旧证据。无法修正时按失败收尾。原有并发、过期、已结束、授权、任务归属、路径、版本、验收及写入结果不明的停止与对账规则照常执行。
+
 ## 复核、交付与恢复
 
 普通任务通过可信检查后可在当前租约内交付。高影响任务必须等到PR创建后的下一天，由新的定时运行领取 review；复核事件必须绑定当前 head、main 和合同摘要，PR变化后自动失效。

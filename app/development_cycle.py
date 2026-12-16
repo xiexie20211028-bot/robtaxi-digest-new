@@ -12,7 +12,7 @@ from pathlib import Path
 
 from app.development_policy import (DevelopmentError, RISK_LEVELS, check_fresh, digest, effective_risk, heartbeat_transition,
                                     periods, require, reserve, safe_path, select_tasks, task_exclusion_reason, timestamp, validate_contract,
-                                    validate_policy, verify_review)
+                                    validate_contract_fields, validate_policy, verify_review)
 from app.development_runtime import GitHub, repository_lock, run
 from app.development_recovery import RecoveryBudget, RequestFailure
 from app.development_intake import is_product, needs_intake, intake_key, prepare_product
@@ -735,10 +735,53 @@ def checkpoint_contract(client: GitHub, state: dict, task: dict, contract: dict)
     return result
 
 
+def validate_review_input(review: dict) -> None:
+    require(isinstance(review, dict), '复核字段须放在 {"event":"review","review":{...}} 内')
+    require(review.get("verdict") in ("approve", "changes_requested"), "review.verdict 须为 approve 或 changes_requested")
+    evidence = review.get("evidence")
+    require(isinstance(evidence, list) and evidence and all(isinstance(v, str) and v.strip() for v in evidence),
+            "review.evidence 须为非空的证据文本数组")
+
+
+def validate_progress_input(payload: dict) -> None:
+    require(payload.get("event") in ("checkpoint", "run_failed"), "不允许的检查点事件")
+    stage = payload.get("stage")
+    require(isinstance(stage, str) and stage in CHECKPOINT_STAGES, "检查点阶段无效")
+    summary = payload.get("summary")
+    require(isinstance(summary, str) and 0 < len(summary.strip()) <= 500, "检查点摘要缺失或过长")
+    head_sha = payload.get("head_sha")
+    require(head_sha is None or (isinstance(head_sha, str) and re.fullmatch(r"[0-9a-f]{40}", head_sha)),
+            "检查点提交版本无效")
+    if payload["event"] == "run_failed":
+        require(type(payload.get("changed")) is bool, "失败检查点必须声明是否有实际代码修改")
+        require(payload.get("reason", "blocked") in ("network", "interrupted", "tests_failed", "blocked",
+                                                    "reserved_decision", "replan_required"), "未知失败类别")
+
+
+def read_checkpoint_input(path: Path) -> dict:
+    """只校验本地文件。一次读取，正式提交仍需核对远端状态、版本及授权。"""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(payload, dict), "检查点须为 JSON 对象")
+    kind = payload.get("event")
+    if kind == "review":
+        review = payload.get("review")
+        validate_review_input(review)
+        for key, length in (("head_sha", 40), ("base_sha", 40), ("contract_digest", 64)):
+            value = review.get(key)
+            require(isinstance(value, str) and len(value) == length and re.fullmatch(r"[0-9a-f]+", value),
+                    f"review.{key} 须为 {length} 位小写十六进制值")
+    elif kind == "contract":
+        contract = payload.get("contract")
+        require(isinstance(contract, dict), '执行说明须放在 {"event":"contract","contract":{...}} 内')
+        validate_contract_fields(contract)
+    else:
+        validate_progress_input(payload)
+    return payload
+
+
 def checkpoint_review(client: GitHub, state: dict, task: dict, claim_event: dict, review: dict) -> dict:
     issue = task["number"]
-    require(isinstance(review, dict) and review.get("verdict") in {"approve", "changes_requested"}
-            and bool(review.get("evidence")), "复核缺少结构化证据")
+    validate_review_input(review)
     pr = task["open_pr"]
     expected = {"head_sha": pr["headRefOid"], "base_sha": state["main_sha"], "contract_digest": task["contract_digest"]}
     require(all(review.get(k) == v for k, v in expected.items()), "本地复核证据已过期或未绑定版本；必须重新复核")
@@ -785,15 +828,10 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
                 and digest(e["contract"]) == task.get("contract_digest") for e in task.get("events", [])), "任务租约对应另一版执行说明")
     if kind == "review":
         return checkpoint_review(client, state, task, claim_event, payload.get("review"))
-    require(kind in {"checkpoint", "run_failed"}, "不允许的检查点事件")
-    stage = payload.get("stage")
-    require(stage in CHECKPOINT_STAGES, "检查点阶段无效")
-    summary = payload.get("summary")
-    require(isinstance(summary, str) and 0 < len(summary.strip()) <= 500, "检查点摘要缺失或过长")
+    validate_progress_input(payload)
+    stage, summary = payload["stage"], payload["summary"]
     head_sha = payload.get("head_sha")
-    require(head_sha is None or bool(re.fullmatch(r"[0-9a-f]{40}", str(head_sha))), "检查点提交版本无效")
     changed = payload.get("changed") if kind == "run_failed" else None
-    require(kind != "run_failed" or type(changed) is bool, "失败检查点必须声明是否有实际代码修改")
     event = {"event": kind, "key": f"{kind}:{claim_event['key']}:{stage}:{head_sha or 'none'}",
              "run_id": getattr(client, "run_id", None),
              "issue": issue, "stage": stage, "summary": summary.strip(), "head_sha": head_sha,
@@ -811,8 +849,6 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
                     require(safe_path(path) and not any(x in path for x in "*?[]") and path in summary
                             and path not in task["contract"]["allowed_paths"], "缺少具体遗漏文件")
                     event["missing_path"] = path
-            require(reason in {"network", "interrupted", "tests_failed", "blocked", "reserved_decision", "replan_required"},
-                    "未知失败类别")
             event.update(reason=reason, evidence_digest=task.get("health_evidence_digest") if client.lane == "fault"
                          else digest((task.get("body") or "").strip()))
     if "cause_key" in payload:
@@ -879,12 +915,15 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true", help="生产验收写回正式状态；省略则只读")
     parser.add_argument("--historical-maintenance", action="store_true", help="只验收--issue指定的历史登记，不改变pilot开发授权")
     parser.add_argument("--event", help="contract/review/checkpoint/run_failed 的结构化 JSON 文件")
+    parser.add_argument("--check-only", action="store_true", help="仅校验 checkpoint 本地输入，不登记运行或提交")
     parser.add_argument("--health-sync", help="本次 health_loop_sync apply 的完整回执，只有成功后才写成功心跳")
     parser.add_argument("--decision", help="本轮健康判断文件；失败时允许缺失并如实报告")
     parser.add_argument("--trigger", choices=["manual", "schedule"], default=None)
     args = parser.parse_args()
     client = None
     try:
+        require(not args.check_only or (args.action == "checkpoint" and not args.start_run and not args.apply),
+                "--check-only 仅用于检查 checkpoint 文件")
         require(args.action != "dispatch" or (args.apply and args.run_id and not args.issue),
                 "dispatch 必须提供 --apply 和正式 --run-id，不允许指定任务")
         require(not args.one_off_test or (args.action == "inspect" and args.start_run and args.trigger == "manual"),
@@ -903,6 +942,20 @@ def main() -> int:
         with repository_lock(policy["repository"]):
             output = (isolated_output(ROOT, args.run_id, args.out, f"{args.action}.json") if args.run_id and args.action != "cloud-heartbeat"
                       else Path(args.out or ".local/robtaxi-development/snapshot.json"))
+            if args.action == "checkpoint":
+                require(not args.start_run and args.issue and args.event, "checkpoint 需要 --issue 和 --event")
+                # initialize_run 可能补写过期回执。只有在此之前的本地输入错误才能原轮纠正。
+                try:
+                    payload = read_checkpoint_input(Path(args.event))
+                except (DevelopmentError, ValueError, FileNotFoundError) as exc:
+                    print(json.dumps({"action": "checkpoint", "ok": False, "error": "invalid_checkpoint_input",
+                                      "submitted": False, "message": str(exc),
+                                      "hint": "仅在原任务仍有效且预算充足时，修正输入后用同一运行编号重新提交"},
+                                     ensure_ascii=False), file=sys.stderr)
+                    return 3
+                if args.check_only:
+                    print(json.dumps({"action": "checkpoint", "input_valid": True, "submitted": False}))
+                    return 0
             if args.start_run:
                 require(args.action == "inspect" and policy["mode"] in {"pilot", "active"}, "只能在正式运行起点登记预算")
                 if policy.get("split_dispatch"):
@@ -960,8 +1013,7 @@ def main() -> int:
                     require(bool(args.issue) and bool(args.stage), "release需要--issue与--stage")
                     result = release_task(client, policy, state, args.issue, args.stage)
                 else:
-                    require(bool(args.issue) and bool(args.event), "checkpoint 需要 --issue 和 --event")
-                    result = checkpoint(client, policy, state, args.issue, json.loads(Path(args.event).read_text()))
+                    result = checkpoint(client, policy, state, args.issue, payload)
             if client.failures and client.run_id and args.action != "finish" and "completion" not in result:
                 event = {"event": "diagnostic_summary", "key": f"diagnostic:{client.run_id}:{digest(client.failures)}",
                          "run_id": client.run_id, "at": datetime.now(timezone.utc).isoformat(),
