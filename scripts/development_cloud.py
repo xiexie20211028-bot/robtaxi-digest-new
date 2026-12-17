@@ -108,7 +108,7 @@ def merge_once(client, h, receipt, now):
         run(["gh", "api", "--method", "PUT", endpoint + "/merge", "--input", "-"],
             stdin=json.dumps({"sha": h["head_sha"], "merge_method": "squash",
                               "commit_title": f"自动交付任务 #{h['issue']} (#{h['pr']})",
-                              "commit_message": f"Refs #{h['issue']}"}),
+                              "commit_message": f"Refs #{h['issue']}\n\nDigest-Handoff: {h['key']}"}),
             timeout=25, env={"PATH": os.environ["PATH"], "GH_TOKEN": os.environ["GH_TOKEN"]})
     except (DevelopmentError, OSError):
         receipt["response_lost_or_rejected"] = True

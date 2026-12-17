@@ -152,3 +152,60 @@ def test_cloud_delivery_from_control_record(monkeypatch, case):
             cloud.execute(client,key,42,base,receipt)
         assert len(attempts) == int(case == "no_merge")
         assert receipt.get("merged") is not True
+
+
+
+def test_handoff_reuses_existing_dispatch_when_response_lost(monkeypatch):
+    from types import SimpleNamespace
+    from app import development_transfer as transfer
+    from app.development_cycle import load_policy
+    now = datetime.now(timezone.utc)
+    control, dispatched = [], []
+    policy = load_policy()
+    client = SimpleNamespace(lane="product", repo=policy["repository"], policy=policy, run_id="independent",
+        run_started={"trigger":"schedule"}, budget=SimpleNamespace(remaining=lambda:500,
+        deadline=now+timedelta(seconds=500)), events=lambda *args:list(control),append=control.append)
+    def send(*args,**kwargs):
+        dispatched.append(args)
+        return ""  # HTTP 回包丢失，只从列表核实已创建的运行
+    def api(path):
+        recorded = control[0]
+        row = dict(event="workflow_dispatch",run_attempt=1,id=42,head_branch="main",
+                   actor={"login":policy["trusted_actors"][0]},repository={"full_name":client.repo},
+                   head_sha="b"*40,path=".github/workflows/development-merge.yml",
+                   display_title="digest-"+recorded["key"])
+        return dict(workflow_runs=[row]) if "?" in path else row
+    client.gh,client.api = send,api
+    lease = dict(action="review",contract_digest="c"*64,key="claim")
+    result = dict(issue=75,head_sha="a"*40,base_sha="b"*40,contract_digest="c"*64)
+    monkeypatch.setattr(transfer,"review_key",lambda *args:"signed")
+    for _ in range(2):
+        assert transfer.submit(client,lease,dict(number=225),result,"ref")["actions_run_id"] == 42
+    assert len(dispatched) == 1
+    assert [e["event"] for e in control] == ["cloud_handoff","cloud_accepted"]
+    assert transfer.timestamp(control[0]["until"]) == client.budget.deadline-timedelta(seconds=120)
+    with pytest.raises(DevelopmentError):
+        transfer.submit(client,lease,dict(number=225),dict(result,head_sha="d"*40),"ref")
+
+
+def test_local_cloud_path_can_only_handoff(monkeypatch):
+    from scripts import development_delivery as delivery
+    from app import development_transfer as transfer
+    from test_development_delivery_flow import Server
+    server = Server()
+    server.policy["cloud_merge"] = True
+    server.lane = "product"
+    server.run_started = {"trigger":"schedule"}
+    server.control[1]["contract_digest"] = "contract"
+    server.control[1]["at"] = server.control[0]["at"]
+    monkeypatch.setattr(delivery,"assert_trusted_checkout",lambda c: "a"*40)
+    monkeypatch.setattr(delivery,"run",lambda *a,**kw: "a"*40)
+    monkeypatch.setattr(delivery,"github_gate",lambda *args: dict(issue=69,production=dict(kind="task"),
+                        contract_digest="contract",paths=["app/report.py"],head_sha="b"*40,base_sha="a"*40))
+    monkeypatch.setattr(transfer,"review_key",lambda *args: "approval")
+    monkeypatch.setattr(transfer,"submit",lambda *args: {"actions_run_id":123})
+    result = delivery.merge(server,server.policy,116)
+    assert result["cloud"]["actions_run_id"] == 123
+    assert server.commands == [("pr","ready")]
+    assert result["released"] == "release:task:today:69"
+    assert not any(r["event"] in {"merge_attempt","delivery"} for r in server.control)

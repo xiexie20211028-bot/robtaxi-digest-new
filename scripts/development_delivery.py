@@ -103,6 +103,16 @@ def recover_merged(client: GitHub, policy: dict, pr: dict, current_main: str) ->
     require(bool(pending), "没有可信合并预留，不能把手工合并登记为自动交付")
     from app.development_transfer import check_recovery
     check_recovery(pr, pending, control_events)
+    transfers = [e for e in control_events if e.get("event") == "cloud_handoff"
+                 and e.get("reservation") == pending["key"]]
+    if transfers:
+        commit = client.api(f"repos/{client.repo}/commits/{pr['merge_commit_sha']}")
+        require(commit["sha"] == pr["merge_commit_sha"] and
+                [p["sha"] for p in commit["parents"]] == [pending["base_sha"]]
+                and any("Digest-Handoff: " + e["key"] in commit["commit"]["message"].splitlines()
+                        and e.get("head_sha") == pr["head"]["sha"]
+                        and timestamp(e["at"]) <= timestamp(pr["merged_at"]) <= timestamp(e["until"])
+                        for e in transfers), "实际合并版本未绑定原交接或主分支已变化")
     if task:
         expected = {"issue": issue, "pr": pr["number"], "head_sha": pr["head"]["sha"],
                     "key": pending["key"], "merge_sha": pr["merge_commit_sha"],
