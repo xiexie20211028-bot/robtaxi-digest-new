@@ -39,7 +39,7 @@ def verify_inputs(task, lease, contract, policy, base, read_file):
 
 def correction(history, claim, payload):
     key = "input:" + claim["key"] + ":"
-    attempts = {e["key"] for e in history if e.get("event") == "input_rejected" and e["key"].startswith(key)}
+    attempts = {e["key"] for e in history if e.get("event") in {"input_rejected","run_failed"} and e.get("key","").startswith(key)}
     identity = key + digest(payload)
     require(identity not in attempts, "输入未变化，禁止重复提交")
     require(len(attempts) < 3, "两次纠正已用完")
@@ -47,15 +47,41 @@ def correction(history, claim, payload):
 
 
 def reject(client, policy, state, task, lease, payload, reason):
-    from .development_cycle import checkpoint, release_task
+    from .development_cycle import release_task
     issue = task["number"]
     key, attempt = correction(task["events"], lease, payload)
-    client.append(dict(event="input_rejected", issue=issue, key=key, claim_key=lease["key"],
-                       run_id=client.run_id, correction=attempt, at=datetime.now(timezone.utc).isoformat(),
-                       reason=reason[:200]), issue)
+    # 规划认领只持有上一版合同摘要，不能借用开发检查点。最终退回只写一份可恢复的失败证据。
+    event = dict(event="input_rejected", issue=issue, key=key, claim_key=lease["key"],
+                 run_id=client.run_id, correction=attempt, at=datetime.now(timezone.utc).isoformat(),
+                 summary=reason[:200])
     if attempt >= 2:
-        checkpoint(client, policy, state, issue, dict(event="run_failed", stage="blocked", changed=False,
-                    reason="blocked", summary="输入已纠正两次，仍未通过：" + reason[:200]))
+        event.update(event="run_failed", stage="blocked", reason="blocked", changed=False,
+                     contract_digest=lease.get("previous_contract_digest"), lane=client.lane,
+                     summary="输入已纠正两次，仍未通过：" + reason[:200])
+    client.append(event, issue)
+    if attempt >= 2:
         release_task(client, policy, state, issue, "blocked")
     return dict(action="checkpoint", error="invalid_checkpoint_input", submitted=False, message=reason,
                 corrections_left=2-attempt, released=attempt >= 2, **clock(client.budget))
+
+
+def review_input(fields):
+    """只包装已审核的版本，不查询、替换或猜测提交号。"""
+    import re
+    from .development_cycle import validate_review_input
+    validate_review_input(fields)
+    for key, size in (("head_sha",40),("base_sha",40),("contract_digest",64)):
+        value = fields.get(key)
+        require(isinstance(value,str) and len(value)==size and re.fullmatch("[0-9a-f]+",value),
+                f"缺少原复核版本 {key}")
+    return {"event":"review","review":{k:fields[k] for k in
+            ("head_sha","base_sha","contract_digest","verdict","evidence")}}
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from pathlib import Path
+    parser = argparse.ArgumentParser(description="仅将独立复核原始字段包装为检查点，不写正式事件")
+    parser.add_argument("--review", required=True, type=Path)
+    print(json.dumps(review_input(json.loads(parser.parse_args().review.read_text())),ensure_ascii=False))

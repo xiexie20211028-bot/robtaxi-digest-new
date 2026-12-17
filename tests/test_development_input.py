@@ -41,3 +41,27 @@ def test_190_invalid_review(tmp_path):
     f.write_text('{"event":"review","verdict":"approve"}')
     with pytest.raises(DevelopmentError):
         read_checkpoint_input(f)
+
+
+def test_existing_plan_exhausted(monkeypatch):
+    from app.development_input import reject
+    from app import development_cycle
+    history, released = [], []
+    client = SimpleNamespace(run_id="r",lane="product",append=lambda event,n: history.append(event),
+                             budget=SimpleNamespace(remaining=lambda:808,deadline=datetime.now(timezone.utc)))
+    task = dict(number=65,events=history)
+    lease = dict(key="plan",previous_contract_digest="old")
+    monkeypatch.setattr(development_cycle,"release_task",lambda *args:released.append(args[-1]))
+    for i in range(3):
+        result = reject(client,{}, {}, task,lease,dict(version=i),"file")
+        assert result["corrections_left"] == 2-i
+    assert released == ["blocked"]
+    assert history[-1]["contract_digest"] == "old" and history[-1]["changed"] is False
+
+
+def test_review_wrapper():
+    from app.development_input import review_input
+    fields = dict(head_sha="a"*40,base_sha="b"*40,contract_digest="c"*64,evidence=["ok"],verdict="approve")
+    assert review_input(fields)["review"] == fields
+    with pytest.raises(DevelopmentError):
+        review_input(dict(fields,base_sha=""))
