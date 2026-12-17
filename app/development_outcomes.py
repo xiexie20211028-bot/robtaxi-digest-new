@@ -456,6 +456,25 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
                                   if source_complete and current_data and decision.get("run_id") and row.get("occurrence_count") == 1
                                   and row.get("last_run_id") == decision.get("run_id") and not key.startswith("review:")
                                   and row.get("lifecycle") == "open"])
+        mine = [e for e in events if e.get("run_id") == run_id]
+        observations = [o for e in mine if e.get("event") == "dispatch_verification_checked"
+                        for o in e.get("observations", []) if o.get("issue") == e.get("issue")
+                        and o.get("merge_sha") and o.get("contract_digest") and o.get("evidence_digest")
+                        and type(o.get("remaining")) is int and o["remaining"] > 0]
+        heads = {t["number"]: (t.get("open_pr") or t.get("awaiting_production") or {}).get("headRefOid")
+                 for t in tasks}
+        handoffs = {e["key"]:e for e in mine if e.get("event") == "cloud_handoff"}
+        result.update(
+            claimed_here=sorted({e["issue"] for e in mine if e.get("event") == "task_claimed"}),
+            uploaded_here=sorted({e["issue"] for e in evidence if e["stage"] == "pr_created"
+                                and e.get("head_sha") and heads.get(e["issue"]) == e["head_sha"]}),
+            reviewed_here=sorted({e["issue"] for e in evidence if e["stage"] == "review" and e.get("verdict") == "approve"}),
+            transferred_here=sorted({e["issue"] for e in mine if e.get("event") == "cloud_accepted"
+                                    and e.get("actions_run_id") and e.get("handoff") in handoffs
+                                    and handoffs[e["handoff"]]["issue"] == e["issue"]}),
+            observed_here=sorted(set(result["online_verified"]) | {o["issue"] for o in observations if o.get("credited")}),
+            manual_here=sorted({e["issue"] for e in evidence if e.get("type") == "manual"}),
+            observations=observations)
         if lane == "product":
             result.update(inspection="not_applicable", source_inspection="not_applicable",
                           evidence_status="not_applicable", production_opportunity=None,
