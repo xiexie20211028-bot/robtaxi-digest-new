@@ -7,7 +7,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.development_policy import DevelopmentError, digest, production_status, require, timestamp, validate_contract
+from app.development_policy import DevelopmentError, digest, periods, production_status, require, timestamp, validate_contract
 from app.health_evidence import FETCH_COUNT_SOURCES, fetched_items, usable_health_report, matches_production
 from app.health_loop import _source_participated
 from app.health_issue import build_incidents
@@ -134,6 +134,9 @@ def collect_evidence(client, policy: dict, pr: dict, contract: dict, verifier: s
         row = {"id": run["id"], "attempt": run["run_attempt"], "created_at": run["created_at"],
                "event": "schedule", "contains_merge": contains_merge, "commit_sha": run["head_sha"],
                "artifacts_complete": False, "acceptance_passed": None, "sources_executed": []}
+        if contiguous or contract["production"].get("unit") == "day":
+            row.update(observation_day=periods(timestamp(run["created_at"]))[0],
+                       run_started_at=run.get("run_started_at"))
         if not contains_merge or not completed:
             # 本次（含重跑）尚无正式产物时，保留位置，不能跨过它凑足连续两次。
             if contiguous:
@@ -148,7 +151,9 @@ def collect_evidence(client, policy: dict, pr: dict, contract: dict, verifier: s
             health = None
             if verifier in {"source_health_v1", "health_check_v1"}:
                 health, health_digest = artifact_json(client, run, artifacts, "robtaxi-health", "health_report.json")
-                if not matches_production(health, run, policy['repository'], report_digest):
+                if (not matches_production(health, run, policy['repository'], report_digest)
+                        or (health and health.get("date_bj") and "observation_day" in row
+                            and health["date_bj"] != row["observation_day"])):
                     health = None
             if verifier == "health_check_v1":
                 check = contract["production"]["assertions"]["check_id"]
@@ -524,13 +529,18 @@ def reconcile_production(client, policy: dict, issue: int | None = None, *, appl
             if not product_receipt_matches(delivery, saved):
                 results.append({"issue": number, "status": "delivery_records_incomplete"})
                 continue
+        observation = {}
         if saved:
             status = "complete" if saved["event"] == "production_verified" else "requeue"
             evidence = saved.get("evidence", []) if count_source or name in PROFILE_FILES else []
         else:
             evidence = [] if no_observation else collect_evidence(client, policy, pr, contract, name)
-            status = production_status(acceptance, delivery["merge_sha"], evidence)
+            status = production_status(acceptance, delivery["merge_sha"], evidence, progress=observation)
         result = {"issue": number, "status": status, "runs": [r["id"] for r in evidence]}
+        if observation and status == "observing":
+            result["observation"] = dict(observation, issue=number, merge_sha=delivery["merge_sha"],
+                contract_digest=delivery["contract_digest"], verifier=name, verifier_version=version,
+                evidence_digest=digest(evidence))
         results.append(result)
         if status == "observing":
             continue
