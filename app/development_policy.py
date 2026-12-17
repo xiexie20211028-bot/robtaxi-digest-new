@@ -47,6 +47,9 @@ def validate_policy(policy: dict, legacy: dict | None = None) -> None:
     require(policy.get("executor") == "codex_scheduled", "研发执行器必须是 Codex 定时任务")
     require(policy.get("mode") in {"off", "shadow", "pilot", "active"}, "运行模式无效")
     require(not (legacy or {}).get("enabled") or policy["mode"] == "off", "旧单信源自动修复与新调度不能同时启用")
+    require(type(policy.get("cloud_merge", False)) is bool, "交付开关必须是布尔值")
+    if policy.get("cloud_merge"):
+        require(version.endswith("v3") and policy.get("split_dispatch") is True, "云端交付必须采用分班预算")
     ceilings = {"monthly_extra_fen": 10000, "task_lease_seconds": 5400, "max_repair_attempts": 2}
     if version.endswith("v2"):
         ceilings.update(daily_tasks=1, daily_merges=1)

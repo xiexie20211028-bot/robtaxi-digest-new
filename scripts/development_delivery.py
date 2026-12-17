@@ -103,6 +103,16 @@ def recover_merged(client: GitHub, policy: dict, pr: dict, current_main: str) ->
     require(bool(pending), "没有可信合并预留，不能把手工合并登记为自动交付")
     from app.development_transfer import check_recovery
     check_recovery(pr, pending, control_events)
+    transfers = [e for e in control_events if e.get("event") == "cloud_handoff"
+                 and e.get("reservation") == pending["key"]]
+    if transfers:
+        commit = client.api(f"repos/{client.repo}/commits/{pr['merge_commit_sha']}")
+        require(commit["sha"] == pr["merge_commit_sha"] and
+                [p["sha"] for p in commit["parents"]] == [pending["base_sha"]]
+                and any("Digest-Handoff: " + e["key"] in commit["commit"]["message"].splitlines()
+                        and e.get("head_sha") == pr["head"]["sha"]
+                        and timestamp(e["at"]) <= timestamp(pr["merged_at"]) <= timestamp(e["until"])
+                        for e in transfers), "实际合并版本未绑定原交接或主分支已变化")
     if task:
         expected = {"issue": issue, "pr": pr["number"], "head_sha": pr["head"]["sha"],
                     "key": pending["key"], "merge_sha": pr["merge_commit_sha"],
@@ -332,6 +342,9 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
     cloud = policy.get("cloud_merge") is True
     require(not active(events, result["issue"], datetime.now(timezone.utc)) or cloud, "云端已占用交付")
     if cloud:
+        require(client.lane in {"fault", "product"} and client.run_started.get("trigger") == "schedule",
+                "只有正式的分班调度可交接")
+        require(run(["git", "merge-base", base, head], cwd=ROOT).strip() == base, "主分支已前进，先同步并重测")
         review_key(history, events, result)
         require(claim_event["action"] in {"review", "delivery"}, "缺少审核或交付认领")
     if pr["draft"]:
@@ -396,7 +409,11 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
     if cloud:
         delivery_lease(client, client.events(), result["issue"])
         accepted = submit(client, claim_event, pr, result, key)
-        return {**waiting_for_ci(client, result["issue"], pr, claim_event), "cloud": accepted}
+        # 云端已确认接收。交付占用持续到最初截止时间，本地可以处理其他独立任务。
+        from app.development_cycle import release_task
+        waiting = waiting_for_ci(client, result["issue"], pr, claim_event)
+        released = release_task(client, policy, {"tasks": [task]}, result["issue"], "waiting_ci")
+        return {**waiting, "cloud": accepted, "released": released["key"]}
     client.append({"event": "merge_attempt", "key": attempt_key, "pr": number,
                    "issue": result["issue"], "base_sha": base, "contract_digest": result["contract_digest"],
                    "run_id": getattr(client, "run_id", None), "lane": getattr(client, "lane", "legacy"),
