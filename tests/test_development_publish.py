@@ -49,3 +49,14 @@ def test_lost_draft_response():
     assert p.draft(client, 190, "branch", "new", lambda: None) == 191
     assert p.draft(client, 190, "branch", "new", pytest.fail) == 191
     assert len(rows) == 1
+
+
+def test_two_repairs_do_not_restart_with_new_shift():
+    policy = dict(max_repair_attempts=2)
+    task = dict(repair_attempts=1,contract_digest="c",events=[
+        dict(event="run_failed",reason="tests_failed",head_sha="bad",contract_digest="c")])
+    with pytest.raises(p.DevelopmentError):
+        p.repair_allowed(task,"bad",policy)
+    p.repair_allowed(task,"changed",policy)
+    with pytest.raises(p.DevelopmentError):
+        p.repair_allowed(dict(task,repair_attempts=2),"changed",policy)

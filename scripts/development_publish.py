@@ -104,6 +104,18 @@ def save(root, contract, policy, marker):
     return git(root, "rev-parse", "HEAD")
 
 
+class TestRejected(DevelopmentError):
+    """仅实际命令失败消耗一次修复机会，超时、授权和网络错误另计。"""
+
+
+def repair_allowed(task, head, policy):
+    require(task.get("repair_attempts", 0) < policy["max_repair_attempts"], "已达到修复上限，等待新证据")
+    for row in task["events"]:
+        if (row.get("event") == "run_failed" and row.get("reason") == "tests_failed"
+                and row.get("head_sha") == head and row.get("contract_digest") == task["contract_digest"]):
+            raise DevelopmentError("此提交已经测试失败，请先修订代码")
+
+
 def verify(root, base, head, task, policy, remaining):
     result = local_gate(task["contract"], policy, base, head, priority=task["priority"],
                         route=task["route"], project_risk=task.get("risk"))
@@ -112,12 +124,21 @@ def verify(root, base, head, task, policy, remaining):
     def check(args, cwd=root):
         seconds = int(remaining()) - 125
         require(seconds > 0, "已到收尾时间，保留本地提交")
-        run([sys.executable, *args], cwd=cwd, env=env, timeout=seconds)
+        try:
+            return run([sys.executable, *args], cwd=cwd, env=env, timeout=seconds)
+        except DevelopmentError as exc:
+            if "退出码" not in str(exc):
+                raise
+            raise TestRejected("验证未通过 " + " ".join(args[:4])) from exc
 
     tests = sorted(set(re.findall(r"tests/[\w/]+\.py(?:::\w+)*", "\n".join(task["contract"]["tests"]))))
     if tests:
         check(["-m", "pytest", "-q", *tests])
-    check(["-m", "pytest", "-q"])
+    output = check(["-m", "pytest", "-q"])
+    passed = re.search(r"(\d+) passed", output)
+    result["test_count"] = int(passed[1]) if passed else None
+    check(["-m", "compileall", "-q", "app", "scripts"])
+    git(ROOT, "diff", "--check", base, head)
     check(["-m", "app.validate_sources", "./sources.json"])
     with tempfile.TemporaryDirectory() as tmp:
         check(["scripts/development_replay.py", "--base", base, "--head", head, "--out", tmp + "/proof.json"], ROOT)
@@ -164,8 +185,14 @@ def publish(client, policy, issue, prepare):
     git(ROOT, "fetch", "origin", "main")
     require(git(ROOT, "rev-parse", "FETCH_HEAD") == base, "正式版本已变化，重新派工")
     before = remote(ROOT, branch)
-    known = {lease.get("repair_head_sha")} | {e.get("head_sha") for e in task["events"]
-             if e.get("stage") == "tests_passed" and e.get("contract_digest") == binding}
+    pr_now = task.get("open_pr") or {}
+    if pr_now:
+        require(lease.get("repair_pr") == pr_now["number"] and pr_now.get("headRefName") == branch
+                and before == pr_now.get("headRefOid") and (prepare or pr_now.get("isDraft")),
+                "现有 PR 必须先核实退修授权并转为草稿")
+    known = {e.get("head_sha") for e in task["events"]
+             if e.get("event") == "checkpoint" and e.get("stage") == "tests_passed"
+             and e.get("claim_key") and e.get("run_id") and e.get("issue") == issue}
     require(before is None or before in known, "远端提交归属未知")
     if lease.get("repair_pr") and prepare and not (task.get("open_pr") or {}).get("isDraft"):
         prepare_repair(client, policy, lease["repair_pr"])
@@ -198,7 +225,20 @@ def publish(client, policy, issue, prepare):
         return {"worktree": str(root), "branch": branch, "base_sha": base, "pending": changed(root)}
     guard()
     head = save(root, contract, policy, marker)
-    proof = verify(root, base, head, task, policy, client.budget.remaining)
+    repair_allowed(task, head, policy)
+    from scripts.development_replay import export_revision
+    try:
+        with tempfile.TemporaryDirectory(prefix="digest-verify-") as directory:
+            candidate = Path(directory) / "candidate"
+            export_revision(head, candidate)
+            proof = verify(candidate, base, head, task, policy, client.budget.remaining)
+    except TestRejected as exc:
+        guard()
+        checkpoint(client, policy, state, issue, dict(event="run_failed", stage="blocked",
+                   reason="tests_failed", changed=True, head_sha=head, summary=str(exc)))
+        raise
+    for opts in ([], ["--push"]):
+        require(git(root, "remote", "get-url", *opts, "--all", "origin") in urls, "工作区远端仓库不符")
     require(not changed(root) and git(root, "rev-parse", "HEAD") == head, "测试后代码有变化")
     guard()
 
@@ -206,11 +246,13 @@ def publish(client, policy, issue, prepare):
         checkpoint(client, policy, state, issue, {"event": "checkpoint", "stage": stage,
                    "head_sha": head, "summary": summary})
 
-    record("tests_passed", f"本地版本 {head} 全量、配置和业务回放通过 {proof['replay']}")
+    record("tests_passed", f"本地版本 {head} 全量 {proof['test_count']} 项通过，配置和业务回放通过 {proof['replay']}")
     try:
         status = ensure_uploaded(root, branch, before, head, guard)
     except (DevelopmentError, OSError):
-        record("blocked", "Git 上传未确认，保留已测提交。先查询远端，再核实宿主授权或网络。")
+        # 远端或身份未知时不再写正式状态。主机拒绝可能发生在程序启动之前。
+        print(json.dumps({"status":"upload_unconfirmed","head":head,"branch":branch,
+                          "next":"先查远端和宿主拒绝记录，保留已测提交"},ensure_ascii=False),file=sys.stderr)
         raise
     pr = draft(client, issue, branch, head, guard)
     record("pr_created", f"远端版本已确认，草稿 #{pr}")
