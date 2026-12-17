@@ -74,6 +74,13 @@ def daily_seconds(events: list[dict], now: datetime, *, active_run_id: str | Non
             at = timestamp(event["at"])
             require(run not in ends or ends[run] == at, "运行结束时间冲突")
             ends[run] = at
+    # 同一轮本地与云端重叠时间只计一次。结果未知时预留至交接截止。
+    for transfer in events:
+        if transfer.get("event") == "cloud_handoff" and transfer["run_id"] in ends:
+            owner = transfer["run_id"]
+            require(owner in starts and timestamp(transfer["until"]) <= timestamp(starts[owner]["deadline"]),
+                    "云端不能延长原班次")
+            ends[owner] = max(ends[owner], timestamp(transfer["until"]))
     used = 0.0
     for run, event in starts.items():
         start, deadline = timestamp(event["at"]), timestamp(event["deadline"])
