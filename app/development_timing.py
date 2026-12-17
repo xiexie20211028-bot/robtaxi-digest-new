@@ -48,7 +48,11 @@ def feishu_step_end(client, run, report):
 def production_timing(scheduled: datetime, run: dict, *, health=None, report=None, client=None, observed_at=None) -> dict:
     """run 为当前最新的正式定时记录，health 与 report 只能来自已核对身份和摘要的同批产物。"""
     created = _local(run.get("created_at"))
-    current = created and created.date() == scheduled.date() and created >= scheduled
+    same_day = bool(created and created.date() == scheduled.date())
+    early = same_day and created < scheduled
+    available = bool(same_day and run.get("status") == "completed" and health and
+                     health.get("date_bj") == scheduled.date().isoformat() and health.get("run"))
+    current = same_day and (not early or available)
     started = notified = checked = archived = None
     ready = None
     target = scheduled.replace(hour=9, minute=30)
@@ -105,9 +109,14 @@ def production_timing(scheduled: datetime, run: dict, *, health=None, report=Non
                 break
     if observed_at and observed_at >= target and status in {"not_created", "queued", "running", "missing_self_check"}:
         ready = False
+    if early and available:
+        parts.append("当日已有报告，早于计划，归属待核对")
+        ready = None
     clocks = {"scheduled_at": scheduled, "observed_at": observed_at, "created_at": created if current else None,
               "started_at": started, "notified_at": notified, "self_check_at": checked, "archived_at": archived}
-    return {"status": status, "summary": "，".join([*parts, label]), "ready_by_0930": ready,
+    return {"status": status, "report_available": available, "report_date": (health or {}).get("date_bj"),
+            "schedule_relation": "before_plan_unconfirmed" if early else "same_day_candidate" if same_day else "unknown",
+            "summary": "，".join([*parts, label]), "ready_by_0930": ready,
             "production_run_id": str(run["id"]) if current else None,
             "attempt": run["run_attempt"] if current else None,
             **{k: v.isoformat() if v else None for k, v in clocks.items()}}

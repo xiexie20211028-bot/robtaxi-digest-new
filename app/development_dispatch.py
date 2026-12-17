@@ -182,6 +182,7 @@ def dispatch_work(client, owner, policy, directory):
         result["verification"] = verified
         client.append({"event": "dispatch_verification_checked", "key": f"dispatch-verify:{client.run_id}:{proof['key']}:{main}:{issue}",
             "run_id": client.run_id, "issue": issue, "source_queue_key": proof["key"], "main_sha": main,
+            "observations": [r["observation"] for r in verified.get("results", []) if r.get("observation")],
             "result_digest": digest(verified), "at": datetime.now(timezone.utc).isoformat()})
         state = snapshot(client, policy)
 
