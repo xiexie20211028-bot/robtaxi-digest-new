@@ -79,7 +79,9 @@ def dispatch(owner, policy, directory: Path):
     try:
         if owner.budget.remaining() > 300:
             client = bounded_client(owner, owner.budget.deadline - timedelta(minutes=3))
-            return dispatch_work(client, owner, policy, directory)
+            from .development_input import clock
+            result = dispatch_work(client, owner, policy, directory)
+            return {**result, **clock(owner.budget)}
         reason = "剩余预算仅够正式收尾，未启动来源读取、验收或任务认领"
     except StageTimeUp:
         reason = "工作阶段已到收尾预留时间，已保存的证据保留，剩余项目待核验"
@@ -180,6 +182,7 @@ def dispatch_work(client, owner, policy, directory):
         result["verification"] = verified
         client.append({"event": "dispatch_verification_checked", "key": f"dispatch-verify:{client.run_id}:{proof['key']}:{main}:{issue}",
             "run_id": client.run_id, "issue": issue, "source_queue_key": proof["key"], "main_sha": main,
+            "observations": [r["observation"] for r in verified.get("results", []) if r.get("observation")],
             "result_digest": digest(verified), "at": datetime.now(timezone.utc).isoformat()})
         state = snapshot(client, policy)
 

@@ -101,6 +101,18 @@ def recover_merged(client: GitHub, policy: dict, pr: dict, current_main: str) ->
                     and event.get("pr") == pr["number"] and event.get("head_sha") == pr["head"]["sha"]
                     and (not task or event.get("issue") == issue and event.get("contract_digest") == claim_event.get("contract_digest"))), None)
     require(bool(pending), "没有可信合并预留，不能把手工合并登记为自动交付")
+    from app.development_transfer import check_recovery
+    check_recovery(pr, pending, control_events)
+    transfers = [e for e in control_events if e.get("event") == "cloud_handoff"
+                 and e.get("reservation") == pending["key"]]
+    if transfers:
+        commit = client.api(f"repos/{client.repo}/commits/{pr['merge_commit_sha']}")
+        require(commit["sha"] == pr["merge_commit_sha"] and
+                [p["sha"] for p in commit["parents"]] == [pending["base_sha"]]
+                and any("Digest-Handoff: " + e["key"] in commit["commit"]["message"].splitlines()
+                        and e.get("head_sha") == pr["head"]["sha"]
+                        and timestamp(e["at"]) <= timestamp(pr["merged_at"]) <= timestamp(e["until"])
+                        for e in transfers), "实际合并版本未绑定原交接或主分支已变化")
     if task:
         expected = {"issue": issue, "pr": pr["number"], "head_sha": pr["head"]["sha"],
                     "key": pending["key"], "merge_sha": pr["merge_commit_sha"],
@@ -326,6 +338,15 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
             pr = client.api(f"repos/{policy['repository']}/pulls/{number}")
             require(pr["state"] == "open" and pr["head"]["sha"] == head and client.main_sha() == base,
                     "恢复操作期间 PR 或主分支变化，等待重新复核")
+    from app.development_transfer import active, review_key, submit
+    cloud = policy.get("cloud_merge") is True
+    require(not active(events, result["issue"], datetime.now(timezone.utc)) or cloud, "云端已占用交付")
+    if cloud:
+        require(client.lane in {"fault", "product"} and client.run_started.get("trigger") == "schedule",
+                "只有正式的分班调度可交接")
+        require(run(["git", "merge-base", base, head], cwd=ROOT).strip() == base, "主分支已前进，先同步并重测")
+        review_key(history, events, result)
+        require(claim_event["action"] in {"review", "delivery"}, "缺少审核或交付认领")
     if pr["draft"]:
         # 只有范围、独立复核、定向测试证据与当前有效租约均通过才能Ready。
         require(any(e.get("event") == "checkpoint" and e.get("stage") == "tests_passed" and e.get("head_sha") == head
@@ -336,7 +357,7 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
         except RequestFailure:
             require(client.api(f"repos/{policy['repository']}/pulls/{number}").get("draft") is False,
                     "Ready结果不确定；先对账，不重复写入")
-    if not wait_for_ci(client, policy, pr, result["issue"], claim_event, ready_at=ready_at,
+    if not cloud and not wait_for_ci(client, policy, pr, result["issue"], claim_event, ready_at=ready_at,
                        previous_gate_id=recovery["blocker_job_id"] if recovery.get("state") == "retry" else 0,
                        base_sha=base, only_ready_gate=recovery.get("action") in {"refresh_ready", "resume_ready"}):
         return {"event": "checkpoint", "stage": "waiting_ci", "issue": result["issue"], "pr": number}
@@ -359,7 +380,7 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
     # 不使用 --admin / --auto。严格分支保护仍需由启用验收确认，不能绕过未解决讨论/最新基线要求。
     readiness = json.loads(client.gh_read("pr", "view", str(number), "--repo", policy["repository"], "--json", "mergeStateStatus,headRefOid"))
     check_delivery_base(client, pr, result["issue"], claim_event, base, client.main_sha())
-    require(readiness["headRefOid"] == head and readiness["mergeStateStatus"] == "CLEAN", "PR变化或合并门禁尚未满足")
+    require(readiness["headRefOid"] == head and (cloud or readiness["mergeStateStatus"] == "CLEAN"), "PR变化或合并门禁尚未满足")
     day, _ = periods(now)
     impact = None
     if budgeted(policy):
@@ -373,7 +394,7 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
         require_independent(impact, events, result["issue"])
         supersedes = superseded_deliveries(events, result["issue"], result["production"])
     key = f"merge:{day}:{number}:{head}"
-    attempt_key = merge_attempt_key(client, events, number, head, base, result)
+    attempt_key = None if cloud else merge_attempt_key(client, events, number, head, base, result)
     pending = next((event for event in events if event.get("event") == "reserve" and event.get("key") == key), None)
     if pending is None:
         client.append({**reserve(events, policy, now, "merge", key), "issue": result["issue"], "pr": number,
@@ -385,6 +406,14 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
         if budgeted(policy):
             require(pending.get("supersedes_tokens", []) == supersedes, "预留的续修目标已变化，停止合并")
             require(pending.get("impact_keys") == impact, "已有预留与实际交付影响不一致，停止合并")
+    if cloud:
+        delivery_lease(client, client.events(), result["issue"])
+        accepted = submit(client, claim_event, pr, result, key)
+        # 云端已确认接收。交付占用持续到最初截止时间，本地可以处理其他独立任务。
+        from app.development_cycle import release_task
+        waiting = waiting_for_ci(client, result["issue"], pr, claim_event)
+        released = release_task(client, policy, {"tasks": [task]}, result["issue"], "waiting_ci")
+        return {**waiting, "cloud": accepted, "released": released["key"]}
     client.append({"event": "merge_attempt", "key": attempt_key, "pr": number,
                    "issue": result["issue"], "base_sha": base, "contract_digest": result["contract_digest"],
                    "run_id": getattr(client, "run_id", None), "lane": getattr(client, "lane", "legacy"),

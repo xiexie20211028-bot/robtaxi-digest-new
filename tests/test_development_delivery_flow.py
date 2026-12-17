@@ -13,7 +13,8 @@ from scripts.development_delivery import merge, wait_for_ci
 
 class Server:
     def __init__(self, lose_response=False):
-        self.policy = load_policy()
+        # 继续覆盖旧版本的本地合并和故障恢复。云端专属路径由 test_development_cloud 覆盖。
+        self.policy = dict(load_policy(), cloud_merge=False)
         now = datetime.now(timezone.utc)
         self.run_id = "test-delivery"
         deadline = now + timedelta(minutes=20)

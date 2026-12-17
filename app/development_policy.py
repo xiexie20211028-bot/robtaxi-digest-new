@@ -47,6 +47,9 @@ def validate_policy(policy: dict, legacy: dict | None = None) -> None:
     require(policy.get("executor") == "codex_scheduled", "研发执行器必须是 Codex 定时任务")
     require(policy.get("mode") in {"off", "shadow", "pilot", "active"}, "运行模式无效")
     require(not (legacy or {}).get("enabled") or policy["mode"] == "off", "旧单信源自动修复与新调度不能同时启用")
+    require(type(policy.get("cloud_merge", False)) is bool, "交付开关必须是布尔值")
+    if policy.get("cloud_merge"):
+        require(version.endswith("v3") and policy.get("split_dispatch") is True, "云端交付必须采用分班预算")
     ceilings = {"monthly_extra_fen": 10000, "task_lease_seconds": 5400, "max_repair_attempts": 2}
     if version.endswith("v2"):
         ceilings.update(daily_tasks=1, daily_merges=1)
@@ -286,7 +289,7 @@ def verify_review(review: dict, contract: dict, head_sha: str, base_sha: str) ->
     require(bool(review.get("evidence")), "复核缺少证据")
 
 
-def production_status(contract: dict, merge_sha: str, runs: list[dict]) -> str:
+def production_status(contract: dict, merge_sha: str, runs: list[dict], *, progress=None) -> str:
     """输入须由 GitHub/正常生产产物适配器验证；不能接受模型自行勾选。"""
     if not merge_sha:
         return "awaiting_merge"
@@ -302,7 +305,12 @@ def production_status(contract: dict, merge_sha: str, runs: list[dict]) -> str:
         if previous is None or run.get("attempt", 0) > previous.get("attempt", 0):
             latest[run["id"]] = run
     successes = 0
-    for run in sorted(latest.values(), key=lambda row: timestamp(row["created_at"])):
+    last_day = None
+    credited = []
+    # 旧的纯次数合同继续按运行计。正式日检证据及已知按日观察任务按北京时间去重。
+    daily = (contract.get("issue") in {49, 52, 57, 58, 190}
+             or contract["production"].get("unit") == "day" or any("observation_day" in r for r in latest.values()))
+    for run in sorted(latest.values(), key=lambda row: (timestamp(row["created_at"]), str(row["id"]))):
         if run.get("event") != "schedule":
             continue
         if not run.get("contains_merge"):
@@ -322,12 +330,24 @@ def production_status(contract: dict, merge_sha: str, runs: list[dict]) -> str:
                 return "requeue"
         if run.get("acceptance_passed") is not True:
             return "requeue"
-        successes += 1
+        day = periods(timestamp(run["created_at"]))[0]
+        if daily and run.get("observation_day", day) != day:
+            successes = 0
+            continue
+        if successes == 0:
+            credited.clear()
+        if not daily or not successes or last_day != day:
+            successes += 1
+            credited.append([run["id"],run.get("attempt",1),day])
+        last_day = day
     from .health_history import required_recovery_runs
     if contract["production"]["kind"] == "source":
         required = required_recovery_runs(contract.get("issue"), minimum=int(contract["production"].get("required_runs", 2)))
     else:
         required = max(1, int(contract["production"].get("required_runs", 1)))
+    if progress is not None:
+        progress.update(required=required, successes=successes, remaining=max(0,required-successes),
+                        credited=credited if successes else [])
     return "complete" if successes >= required else "observing"
 
 

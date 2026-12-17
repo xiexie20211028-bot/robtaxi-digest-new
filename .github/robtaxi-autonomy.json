@@ -7,6 +7,7 @@
   "project_number": 3,
   "control_issue": 100,
   "split_dispatch": true,
+  "cloud_merge": true,
   "product_intake_after": 210,
   "trusted_actors": ["xiexie20211028-bot"],
   "monthly_extra_fen": 10000,
