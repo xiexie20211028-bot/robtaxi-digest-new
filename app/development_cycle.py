@@ -758,7 +758,7 @@ def validate_progress_input(payload: dict) -> None:
                                                     "reserved_decision", "replan_required"), "未知失败类别")
 
 
-def read_checkpoint_input(path: Path) -> dict:
+def read_checkpoint_input(path: Path, *, defer_contract=False) -> dict:
     """只校验本地文件。一次读取，正式提交仍需核对远端状态、版本及授权。"""
     payload = json.loads(path.read_text(encoding="utf-8"))
     require(isinstance(payload, dict), "检查点须为 JSON 对象")
@@ -773,7 +773,10 @@ def read_checkpoint_input(path: Path) -> dict:
     elif kind == "contract":
         contract = payload.get("contract")
         require(isinstance(contract, dict), '执行说明须放在 {"event":"contract","contract":{...}} 内')
-        validate_contract_fields(contract)
+        if defer_contract and contract.get("version") != 1 and "rollback_conditions" not in contract:
+            validate_contract_fields(dict(contract, rollback_conditions=["待核实原回退条件"]))
+        else:
+            validate_contract_fields(contract)
     else:
         validate_progress_input(payload)
     return payload
@@ -946,7 +949,7 @@ def main() -> int:
                 require(not args.start_run and args.issue and args.event, "checkpoint 需要 --issue 和 --event")
                 # initialize_run 可能补写过期回执。只有在此之前的本地输入错误才能原轮纠正。
                 try:
-                    payload = read_checkpoint_input(Path(args.event))
+                    payload = read_checkpoint_input(Path(args.event), defer_contract=bool(args.run_id and not args.check_only and policy.get("split_dispatch")))
                 except (DevelopmentError, ValueError, FileNotFoundError) as exc:
                     print(json.dumps({"action": "checkpoint", "ok": False, "error": "invalid_checkpoint_input",
                                       "submitted": False, "message": str(exc),
@@ -988,6 +991,16 @@ def main() -> int:
                         decision_path=last.get("decision"), health_sync_path=last.get("receipt"))
             elif args.action == "finish":
                 from app.development_outcomes import finalize_run
+                if (client.lane in {"product", "fault"} and client.budget.remaining() > 120
+                        and args.outcome != "failed"):
+                    pending = snapshot(client, policy)
+                    action = pending.get("next_action")
+                    if action and (client.budget.remaining() >= 480 or active_claim(
+                            pending["events"], action["issue"], datetime.now(timezone.utc))):
+                        from app.development_input import clock
+                        print(json.dumps(dict(error="work_remaining", next_action=action,
+                                              **clock(client.budget)), ensure_ascii=False))
+                        return 3
                 result = finalize_run(client, args.outcome, decision_path=args.decision,
                                       health_sync_path=args.health_sync, trigger=args.trigger,
                                       stop_reason=(args.stop_reason or "")[:300])
@@ -1013,6 +1026,42 @@ def main() -> int:
                     require(bool(args.issue) and bool(args.stage), "release需要--issue与--stage")
                     result = release_task(client, policy, state, args.issue, args.stage)
                 else:
+                    if payload["event"] == "contract" and policy.get("split_dispatch"):
+                        for path in payload["contract"]["allowed_paths"] + payload["contract"]["relevant_paths"]:
+                            require(safe_path(path), "执行说明包含越界路径")
+                        from app.development_input import correction, expand, reject, verify_inputs
+                        task = next(t for t in state["tasks"] if t["number"] == args.issue)
+                        lease = active_claim(state["events"], args.issue, datetime.now(timezone.utc))
+                        require(lease and lease["action"] == "plan", "仅原规划租约可纠正输入")
+                        require_owner(client, lease)
+                        require(client.budget.remaining() > 120 and task["state"] == "OPEN"
+                                and not {policy["labels"][k] for k in ("human","paused")}.intersection(task["labels"]),
+                                "已进入收尾或任务暂停")
+                        previous = task.get("contract") or {}
+                        if digest(previous) != digest(payload["contract"]):
+                            try:
+                                correction(task["events"], lease, payload)
+                            except DevelopmentError as exc:
+                                print(json.dumps(dict(error="invalid_checkpoint_input", submitted=False,
+                                                      message=str(exc)), ensure_ascii=False))
+                                return 3
+                            contract = expand(previous, payload["contract"])
+                            require(not previous or lease.get("previous_contract_digest") == digest(previous),
+                                    "原任务版本已变化，停止写入")
+                            def read_file(path):
+                                file = ROOT / path
+                                if (not file.resolve().is_relative_to(ROOT) or file.is_symlink()
+                                        or not file.is_file() or path.startswith(".git/")):
+                                    return ""
+                                return run(["git", "show", f"{state['main_sha']}:{path}"], cwd=ROOT)
+                            try:
+                                validate_contract(contract, args.issue)
+                                verify_inputs(task, lease, contract, policy, state["main_sha"], read_file)
+                            except (DevelopmentError, TypeError, KeyError) as exc:
+                                feedback = reject(client, policy, state, task, lease, payload, str(exc))
+                                print(json.dumps(feedback, ensure_ascii=False), file=sys.stderr)
+                                return 3
+                            payload["contract"] = contract
                     result = checkpoint(client, policy, state, args.issue, payload)
             if client.failures and client.run_id and args.action != "finish" and "completion" not in result:
                 event = {"event": "diagnostic_summary", "key": f"diagnostic:{client.run_id}:{digest(client.failures)}",
