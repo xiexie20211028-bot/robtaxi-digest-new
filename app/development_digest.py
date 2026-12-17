@@ -264,6 +264,53 @@ def _news(last: dict) -> str:
     return "当天自检结果待核实"
 
 
+def channel_summary(events, day):
+    key = "notification:" + digest("daily:" + day)
+    latest = {}
+    for row in events:
+        if row.get("event") != "notification_receipt" or row.get("notification_key") != key:
+            continue
+        name = row.get("channel")
+        prior = latest.get(name, {})
+        if prior.get("status") == "success":
+            continue
+        if row.get("attempt", 0) >= prior.get("attempt", 0):
+            if row.get("attempt") != prior.get("attempt") or prior.get("status") in {None,"sending"}:
+                latest[name] = row
+    names = {"success":"成功","failed":"失败","unknown":"未知","sending":"待回执"}
+    return "、".join(label + names.get(latest.get(channel,{}).get("status"),"未确认")
+                    for channel,label in (("feishu","飞书"),("wecom","企微")))
+
+
+def stage_summary(rows):
+    parts = []
+    for key, title in (("claimed_here","领取"),("uploaded_here","上传"),("reviewed_here","审核通过"),
+                       ("transferred_here","云端接收"),("observed_here","生产已采用"),("manual_here","人工协助")):
+        numbers = {n for r in rows for n in r.get(key, [])}
+        if numbers:
+            parts.append(title + _numbers(numbers))
+    waiting = {}
+    for r in rows:
+        for item in r.get("observations", []):
+            waiting[item["issue"]] = item["remaining"]
+        for n in r.get("online_verified", []) + r.get("requeued", []):
+            waiting.pop(n, None)
+    if waiting:
+        parts.append("，".join(f"#{n} 还差{left}次" for n,left in sorted(waiting.items())[:3]))
+    return "，".join(parts)
+
+
+def stop_summary(rows):
+    lines = []
+    for row in rows:
+        seconds = row.get("budget_seconds_remaining")
+        if not isinstance(seconds, (float,int)) or seconds <= 120:
+            continue
+        reason = row.get("stop_reason") or row.get("advancement_reason") or "未说明"
+        lines.append(f"{row['slot']} 余{int(seconds)//60}分，{reason[:26]}")
+    return "。".join(lines)
+
+
 def render_digest(day: str, results: list[dict], *, single_run: bool = False, streak: dict | None = None,
                   runtime: str = "") -> str:
     """当日摘要优先保留真实成果、待决策事项、运行证据和下轮动作。"""
@@ -284,6 +331,12 @@ def render_digest(day: str, results: list[dict], *, single_run: bool = False, st
         details.extend(extra)
         decisions.extend(f"#{h['issue']} {h['reason'][:45]}" for h in runs[-1].get("intake_holds", []))
     tail = len(lines)
+    stages = stage_summary(rows)
+    if stages:
+        lines.append(stages)
+    stops = stop_summary(rows)
+    if stops:
+        lines.append(stops)
     fault = next((r for r in reversed(rows) if r["lane"] == "fault"), None)
     if fault:
         lines.append("新闻生产  " + _news(fault))
@@ -332,6 +385,8 @@ def daily_requests(events: list[dict], factory, now: datetime, *, delivered=()):
                 runtime += f"预算计时约 {daily_seconds(events, cutoff) / 60:.0f}/90 分钟，"
         except (DevelopmentError, KeyError, TypeError, ValueError, AttributeError):
             runtime += "用时待核实，"
+        prior = (cutoff.date() - timedelta(days=1)).isoformat()
+        runtime += "昨日回执 " + channel_summary(events, prior) + "，本报送达待确认，"
         body = render_digest(day, rows, streak=streak, runtime=runtime)
         yield factory(event_id, body, at=max(r["finished_at"] for r in rows))
 
