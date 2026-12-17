@@ -225,7 +225,7 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                            and e.get("head_sha") == prs[0]["headRefOid"]]
             task["ci_failed"] = bool(ci_failures)
             business = contract.get("production", {}).get("kind") == "task" and task["number"] != 69
-            task["review_needed"] = bool(contract) and (planned_high or business) and not reviews
+            task["review_needed"] = bool(contract) and (planned_high or business or policy.get("cloud_merge") is True) and not reviews
         elif merged_by_issue.get(task["number"]):
             # 即使进程在合并成功、落回执之前崩溃，也不重新创建 PR。
             task["awaiting_production"] = sorted(merged_by_issue[task["number"]], key=lambda p: p["mergedAt"])[-1]
@@ -375,6 +375,10 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
                 if same_block and not task.get("blocked_reason"):
                     task["blocked_reason"] = "同一证据下任务仍阻塞，等待新证据或明确处理"
             task["pending_delivery_conflicts"] = delivery_preview(client, task, pending, events)
+    from app.development_transfer import active as cloud_active
+    for task in tasks:
+        if cloud_active(events, task["number"], datetime.now(timezone.utc)):
+            task["blocked_reason"] = "云端正在交付，等待实际合并结果"
     selection = select_tasks(tasks, policy)
     # 当天已领取的Issue优先恢复，不受新的P0或阶段变化挤占；其他运行不能接管租约。
     day, _ = periods(datetime.now(timezone.utc))
@@ -737,7 +741,7 @@ def checkpoint_contract(client: GitHub, state: dict, task: dict, contract: dict)
 
 def validate_review_input(review: dict) -> None:
     require(isinstance(review, dict), '复核字段须放在 {"event":"review","review":{...}} 内')
-    require(review.get("verdict") in ("approve", "changes_requested"), "review.verdict 须为 approve 或 changes_requested")
+    require(review.get("verdict") in ("approve", "changes_requested", "needs_approval"), "review.verdict 须为 approve、changes_requested 或 needs_approval")
     evidence = review.get("evidence")
     require(isinstance(evidence, list) and evidence and all(isinstance(v, str) and v.strip() for v in evidence),
             "review.evidence 须为非空的证据文本数组")
@@ -791,6 +795,9 @@ def checkpoint_review(client: GitHub, state: dict, task: dict, claim_event: dict
     existing = next((e for e in reversed(task.get("events", [])) if e.get("event") == "review"
                      and e.get("producer") == "codex-scheduled" and e.get("verdict") == review["verdict"]
                      and all(e.get(k) == v for k, v in expected.items())), None)
+    if existing and review["verdict"] == "needs_approval":
+        client.label(issue, "human")
+        return existing
     if existing:
         client.label(issue, "review" if review["verdict"] == "approve" else "planning")
         return {**existing, "skipped": "复核已正式保存，恢复标签"}
@@ -807,7 +814,8 @@ def checkpoint_review(client: GitHub, state: dict, task: dict, claim_event: dict
     event = {**review, "event": "review", "claim_key": claim_event.get("key"), "run_id": getattr(client, "run_id", None),
              "key": f"review:{issue}:{digest(expected)}:{review['verdict']}", "at": now.isoformat()}
     result = _deduplicated_append(client, event, task.get("events", []), issue)
-    client.label(issue, "review" if review["verdict"] == "approve" else "planning")
+    client.label(issue, "human" if review["verdict"] == "needs_approval" else
+                 "review" if review["verdict"] == "approve" else "planning")
     return result
 
 
@@ -830,6 +838,9 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
             any(e.get("event") == "contract" and e.get("claim_key") == claim_event.get("key")
                 and digest(e["contract"]) == task.get("contract_digest") for e in task.get("events", [])), "任务租约对应另一版执行说明")
     if kind == "review":
+        if policy.get("cloud_merge") is True:
+            require(claim_event["action"] == "review" and client.run_started["trigger"] == "schedule",
+                    "复核必须由新的独立定时会话执行")
         return checkpoint_review(client, state, task, claim_event, payload.get("review"))
     validate_progress_input(payload)
     stage, summary = payload["stage"], payload["summary"]
