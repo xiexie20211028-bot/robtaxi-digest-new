@@ -105,3 +105,7 @@ verify-production 默认为只读；--apply 才按证据写production_verified/p
 以 dispatch 返回的 remaining_seconds、deadline 和 allowed_action 为准。work_remaining 返回原任务。输入错误不消耗代码修复次数，最多改两次，released=true 后重新 dispatch，不得重领阻塞项。复核记录采用嵌套 review 对象，先执行 checkpoint --check-only。
 
 独立复核提供原始五字段后，运行 python3.11 -m app.development_input --review FIELDS.json > REVIEW.json 生成嵌套检查点。禁止自动替换已审版本，提交前先做本地校验。
+
+### 云端交付
+
+以正式 main 的 cloud_merge 为准。启用时，自动任务必须由下一自然日的新定时会话审核。只从控制区调用 development_delivery.py。返回 cloud.actions_run_id 和 released 后即可继续 dispatch，禁止手工补发或本地合并。接收只表示工作流已接单，未证明已合并。下一班从实际 PR 和控制记录恢复。仅在确认合并、重新同步主分支后，继续原生产观察。云端结果未知时保留任务和提交，先查原 Actions 编号和 PR 状态。

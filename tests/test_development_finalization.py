@@ -211,7 +211,7 @@ def checkpoint_cli(tmp_path, monkeypatch):
     claim = {"event": "task_claimed", "issue": 190, "action": "review", "run_id": run_id,
              "key": "claim-190", "contract_digest": digest(contract), "lease_until": deadline}
     control = [{"event": "run_started", "run_id": run_id, "key": "run:" + run_id, "at": now.isoformat(),
-                "deadline": deadline, "policy_schema": client.policy["schema_version"]}, claim]
+                "trigger": "schedule", "deadline": deadline, "policy_schema": client.policy["schema_version"]}, claim]
     task = {"number": 190, "state": "OPEN", "contract": contract, "contract_digest": digest(contract),
             "review_needed": True, "events": [], "open_pr": {"number": 191, "headRefOid": review["head_sha"],
             "createdAt": (now - timedelta(days=1)).isoformat()}}
@@ -370,3 +370,10 @@ def test_project_read_limit_preserves_control_ledger_and_pending_delivery(tmp_pa
     assert saved["conclusion"] == "execution_failed" and saved["waiting_production"] == [73]
     assert not saved["delivery_inventory_complete"]
     assert "已登记待验收：#73；清单待核对" in (root / "daily.md").read_text()
+
+
+def test_cloud_rejects_manual_review(checkpoint_cli):
+    case = checkpoint_cli
+    case.control[0]["trigger"] = "manual"
+    assert case.submit({"event":"review","review":case.review}) == 1
+    assert not case.task["events"]

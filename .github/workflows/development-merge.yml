@@ -1,4 +1,4 @@
-name: 研发交接只读核验
+name: 研发云端交付
 run-name: digest-${{ inputs.handoff }}
 on:
   workflow_dispatch:
@@ -6,20 +6,21 @@ on:
       handoff:
         required: true
         type: string
-permissions:
-  actions: read
-  checks: read
-  issues: read
-  pull-requests: read
-  contents: read
+permissions: {}
 concurrency:
   group: digest-cloud-merge
   cancel-in-progress: false
 jobs:
-  check:
+  delivery:
     if: github.ref == 'refs/heads/main' && github.repository == 'xiexie20211028-bot/robtaxi-digest-new' && github.actor == 'xiexie20211028-bot' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 17
+    permissions:
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,7 +30,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: 只读核对已登记的交接
+      - name: 从可信主分支核对正式交接并按提交号合并
         env:
           GH_TOKEN: ${{ github.token }}
           PROJECT_READ: ${{ secrets.ROBTAXI_PROJECT_READ_TOKEN }}

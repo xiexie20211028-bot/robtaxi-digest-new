@@ -332,6 +332,9 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
     cloud = policy.get("cloud_merge") is True
     require(not active(events, result["issue"], datetime.now(timezone.utc)) or cloud, "云端已占用交付")
     if cloud:
+        require(client.lane in {"fault", "product"} and client.run_started.get("trigger") == "schedule",
+                "只有正式的分班调度可交接")
+        require(run(["git", "merge-base", base, head], cwd=ROOT).strip() == base, "主分支已前进，先同步并重测")
         review_key(history, events, result)
         require(claim_event["action"] in {"review", "delivery"}, "缺少审核或交付认领")
     if pr["draft"]:
@@ -396,7 +399,11 @@ def merge(client: GitHub, policy: dict, number: int) -> dict:
     if cloud:
         delivery_lease(client, client.events(), result["issue"])
         accepted = submit(client, claim_event, pr, result, key)
-        return {**waiting_for_ci(client, result["issue"], pr, claim_event), "cloud": accepted}
+        # 云端已确认接收。交付占用持续到最初截止时间，本地可以处理其他独立任务。
+        from app.development_cycle import release_task
+        waiting = waiting_for_ci(client, result["issue"], pr, claim_event)
+        released = release_task(client, policy, {"tasks": [task]}, result["issue"], "waiting_ci")
+        return {**waiting, "cloud": accepted, "released": released["key"]}
     client.append({"event": "merge_attempt", "key": attempt_key, "pr": number,
                    "issue": result["issue"], "base_sha": base, "contract_digest": result["contract_digest"],
                    "run_id": getattr(client, "run_id", None), "lane": getattr(client, "lane", "legacy"),
