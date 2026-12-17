@@ -1,0 +1,43 @@
+name: 研发交接只读核验
+run-name: digest-${{ inputs.handoff }}
+on:
+  workflow_dispatch:
+    inputs:
+      handoff:
+        required: true
+        type: string
+permissions:
+  actions: read
+  checks: read
+  issues: read
+  pull-requests: read
+  contents: read
+concurrency:
+  group: digest-cloud-merge
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.repository == 'xiexie20211028-bot/robtaxi-digest-new' && github.actor == 'xiexie20211028-bot' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 只读核对已登记的交接
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT_READ: ${{ secrets.ROBTAXI_PROJECT_READ_TOKEN }}
+          HANDOFF: ${{ inputs.handoff }}
+        run: python3 scripts/development_cloud.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delivery-${{ github.run_id }}
+          path: ${{ runner.temp }}/delivery.json
+          if-no-files-found: warn
