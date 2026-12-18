@@ -11,6 +11,20 @@ from .handoff import validate_manifest, validate_legacy_manifest
 from .import_events import import_events
 
 
+def _agent_status_evidence(report: dict, date: str, commit: str, run_id: str) -> dict:
+    # 交接清单由调用方验证，只传递状态和身份，不读取导入条数。
+    return {
+        "run_date": date,
+        "commit_sha": commit,
+        "github_run_id": run_id,
+        "github_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        "agent_run_id": report.get("agent_run_id"),
+        "technical_status": report.get("technical_status"),
+        "business_status": report.get("business_status"),
+        "coverage_audit_status": report.get("coverage_audit_status"),
+    }
+
+
 def prepare(date: str, root: Path, raw: Path, reports: Path, commit: str, run_id: str,
             legacy_status: str, profile: str = "hybrid_domestic") -> dict:
     valid, reason = validate_manifest(root, date, commit, run_id)
@@ -68,7 +82,17 @@ def prepare(date: str, root: Path, raw: Path, reports: Path, commit: str, run_id
     if not legacy_usable:
         notices = ["本期 Legacy 采集未完成，仅采用可用 Agent 研究结果，海外覆盖可能缺失。"] if agent_usable else ["本期两条发现路线均未完成，日报更新失败。"]
     available = legacy_usable or agent_usable
-    patch_report(report_file, active_profile=profile, agent_import_status=imported["status"], agent_imported_count=imported["imported"], domestic_agent_notice="".join(notices), route_status={"agent": agent_report.get("status", reason), "legacy": legacy_status}, publication_status="ready" if available else "failed")
+    patch_report(
+        report_file,
+        active_profile=profile,
+        agent_import_status=imported["status"],
+        agent_imported_count=imported["imported"],
+        domestic_agent_notice="".join(notices),
+        route_status={"agent": agent_report.get("status", reason), "legacy": legacy_status},
+        publication_status="ready" if available else "failed",
+        agent_status_evidence=_agent_status_evidence(agent_report, date, commit, run_id)
+        if valid and profile in {"agent_domestic", "hybrid_domestic"} else {},
+    )
     return {"available": available, "agent_usable": agent_usable, "legacy_usable": legacy_usable, "notice": "".join(notices)}
 
 
