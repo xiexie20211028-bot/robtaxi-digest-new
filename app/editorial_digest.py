@@ -9,7 +9,7 @@ from typing import Any
 from .common import http_post_json, now_beijing, read_json, read_jsonl, write_json
 from .report import mark_stage, patch_report, report_path
 from .render import select_digest_items
-from .source_config import PROFILE_NAMES, load_source_config
+from .source_config import PROFILE_NAMES, apply_profile, load_source_config
 
 
 from .provenance import label as route_label, counts_text
@@ -334,6 +334,14 @@ def load_digest_text(date_text: str, digest_root: str | Path, html_url: str = ""
         return ""
 
 
+def select_notification_fallback(
+    items: list[dict[str, Any]], config: dict[str, Any], report: dict[str, Any]
+) -> list[dict[str, Any]]:
+    profile = str(report.get("active_profile") or "")
+    config, _ = apply_profile(config, profile if profile in PROFILE_NAMES else "")
+    return select_digest_items(items, config["defaults"], config=config)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build direct-readable daily Robtaxi digest text")
     parser.add_argument("--date", default="", help="Date YYYY-MM-DD; default Beijing date")
@@ -351,7 +359,7 @@ def main() -> int:
     report_file = report_path(Path(args.report).expanduser().resolve(), date_text)
     cfg, active_profile = load_source_config(Path(args.sources).expanduser().resolve(), args.profile)
     report = read_json(report_file) if report_file.exists() else {}
-    items = select_digest_items(read_jsonl(in_file), cfg.get("defaults", {}))
+    items = select_digest_items(read_jsonl(in_file), cfg.get("defaults", {}), config=cfg)
     settings = _settings(cfg)
 
     fallback_reason = ""

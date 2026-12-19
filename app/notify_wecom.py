@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .common import http_post_json, now_beijing, read_json, read_jsonl
-from .editorial_digest import load_digest_text
+from .editorial_digest import load_digest_text, select_notification_fallback
 from .report import mark_stage, patch_report, report_path
 
 
@@ -109,6 +109,7 @@ def main() -> int:
         items = read_jsonl(in_file)
         text = load_digest_text(date_text, args.digest_root, args.html_url.strip())
         if not text:
+            items = select_notification_fallback(items, cfg, report)
             text = build_message(date_text, args.html_url.strip(), report, items, top_n=notify_top_n)
 
     run_id = os.environ.get("GITHUB_RUN_ID", "").strip()

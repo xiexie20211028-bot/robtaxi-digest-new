@@ -27,6 +27,7 @@ from .report import load_or_init, mark_stage, patch_report, report_path
 from .source_config import PROFILE_NAMES, load_source_config
 
 
+from .digest_identity import event_conflicts, event_facts
 from .provenance import merge as merge_provenance
 
 ALLOWED_TAGS = ["监管", "融资", "扩张", "合作", "安全", "产品", "运营"]
@@ -60,6 +61,7 @@ def dedupe_l3(items: list[dict[str, Any]], threshold: float = 0.75) -> tuple[lis
         return [], 0
     texts = [f"{x.get('title', '')} {x.get('content', '')[:500]}" for x in items]
     vectors = build_tfidf_vectors(texts)
+    facts = [event_facts(item) for item in items]
     clusters: list[list[int]] = []
     for index, item in enumerate(items):
         canonical_url = str(item.get("canonical_url", item.get("link", ""))).strip()
@@ -75,7 +77,9 @@ def dedupe_l3(items: list[dict[str, Any]], threshold: float = 0.75) -> tuple[lis
                 and cosine_similarity(vectors[index], vectors[cluster[0]]) >= threshold
             )
             semantic_match = cosine_similarity(vectors[index], vectors[cluster[0]]) >= min(0.90, threshold + 0.10)
-            if same_canonical or same_company_event or semantic_match:
+            if (same_canonical or same_company_event or semantic_match) and all(
+                not event_conflicts(facts[index], facts[member]) for member in cluster
+            ):
                 matched_cluster = cluster
                 break
         if matched_cluster is None:

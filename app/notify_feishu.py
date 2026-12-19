@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from .common import http_post_json, now_beijing, read_json, read_jsonl
-from .editorial_digest import load_digest_text
+from .editorial_digest import load_digest_text, select_notification_fallback
 from .report import mark_stage, patch_report, report_path
 
 
@@ -167,6 +167,7 @@ def main() -> int:
         report = read_json(report_file) if report_file.exists() else {}
         text = load_digest_text(date_text, args.digest_root, args.html_url.strip())
         if not text:
+            items = select_notification_fallback(items, cfg, report)
             text = build_message(date_text, args.html_url.strip(), items, report, top_n=notify_top_n)
 
     run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
