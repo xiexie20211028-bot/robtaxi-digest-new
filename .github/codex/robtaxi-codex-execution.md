@@ -108,4 +108,4 @@ verify-production 默认为只读；--apply 才按证据写production_verified/p
 
 ### 云端交付
 
-以正式 main 的 cloud_merge 为准。启用时，自动任务必须由下一自然日的新定时会话审核。只从控制区调用 development_delivery.py。返回 cloud.actions_run_id 和 released 后即可继续 dispatch，禁止手工补发或本地合并。接收只表示工作流已接单，未证明已合并。下一班从实际 PR 和控制记录恢复。仅在确认合并、重新同步主分支后，继续原生产观察。云端结果未知时保留任务和提交，先查原 Actions 编号和 PR 状态。
+以正式 main 的 cloud_merge 为准。启用时，自动任务必须由下一自然日的新定时会话审核。只从控制区调用 development_delivery.py。返回 released 后继续 dispatch。cloud.actions_run_id 只证明已发起，缺失时记录待核实。禁止手工补发、本地合并或重复写入已保存的检查点。GitHub 根据 #100 交接记录与唯一运行身份独立核准，归档接收、尝试与结果。下一班从实际 PR 和控制记录恢复。仅在确认合并、重新同步主分支后，继续原生产观察。云端结果未知时保留任务和提交，先查原 Actions 编号和 PR 状态。
