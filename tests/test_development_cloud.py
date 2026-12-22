@@ -316,3 +316,118 @@ def test_reconcile_offline_merge_and_digest(monkeypatch):
     assert "自动合并 1 项" in _lane_digest("product",[day],[])[0][0]
     assert "自动合并 0 项" in _lane_digest("product",[dict(day, day="2026-11-22")],[])[0][0]
     cycle.release_task(c,c.policy,state,901,"waiting_production")
+
+@pytest.mark.parametrize("case", [
+    "never_sent", "response_lost", "still_active", "same_claim", "expired_lease",
+    "late_metadata", "incomplete", "duplicate", "recorded", "accepted", "permission",
+    "released", "frozen", "other_run", "unknown_title", "auto_merge", "same_session",
+    "already_merged", "new_head", "new_base", "draft", "still_running", "successful", "failed",
+])
+def test_interrupted_cloud_handoff_requires_new_authority_and_conclusive_history(monkeypatch, case):
+    from types import SimpleNamespace
+    from app import development_transfer as transfer
+    from app.development_cycle import load_policy
+    from app.development_recovery import RequestFailure
+
+    policy = load_policy()
+    start = datetime(2026, 12, 21, 1, 35, tzinfo=timezone.utc)
+    now = start
+    monkeypatch.setattr(transfer, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr(transfer, "review_key", lambda *args: "proof")
+    events, calls = [], []
+    client = SimpleNamespace(lane="fault", repo=policy["repository"], policy=policy, run_id="first",
+                             run_started={"trigger": "schedule"}, events=lambda *a: list(events),
+                             budget=SimpleNamespace(remaining=lambda: 600, deadline=now + timedelta(seconds=600)))
+    lease = dict(action="delivery", contract_digest="c"*64, key="old", lease_until=client.budget.deadline.isoformat())
+    result = dict(issue=190, head_sha="a"*40, base_sha="b"*40, contract_digest="c"*64)
+    pr = dict(number=191, state="open", merged=False, draft=False, head={"sha": result["head_sha"]},
+              base={"sha": result["base_sha"], "ref": "main"})
+    def submit():
+        return transfer.submit(client, lease, pr, result, "ref")
+
+    def interrupt(record):
+        events.append(record)
+        raise OSError("登记后掉线")
+
+    client.append = interrupt
+    with pytest.raises(OSError):
+        submit()
+    old = events[0]
+    client.append = events.append
+
+    def send(*args, **kwargs):
+        calls.append(kwargs["stdin"])
+        return '{"workflow_run_id": 43}'
+
+    client.gh = send
+    if case in {"accepted", "recorded"}:
+        events.append(dict(event="cloud_accepted" if case == "accepted" else "cloud_dispatched",
+                           key="dispatch:"+old["key"], handoff=old["key"], issue=190,
+                           run_id=client.run_id, actions_run_id=42))
+    current = dict(pr)
+    if case == "auto_merge":
+        current.update(auto_merge={"enabled": True})
+    if case == "already_merged":
+        current.update(merged=True)
+    if case == "new_head":
+        current.update(head={"sha": "d"*40})
+    if case == "new_base":
+        current.update(base={"sha": "d"*40, "ref": "main"})
+    if case == "draft":
+        current.update(draft=True)
+
+    def read(path):
+        if path.endswith("/pulls/191"):
+            return current
+        assert "created=2026-12-21" in path or calls
+        if case == "permission":
+            raise RequestFailure(["gh", "api"], "HTTP 403", 1, 0)
+        row = dict(id=42, display_title="digest-"+old["key"], created_at=old["at"],
+                   event="workflow_dispatch", head_branch="main", run_attempt=1,
+                   actor={"login": policy["trusted_actors"][0]}, repository={"full_name":client.repo},
+                   head_sha=result["base_sha"], path=".github/workflows/development-merge.yml",
+                   status="in_progress" if case == "still_running" else "completed",
+                   conclusion="success" if case == "successful" else "failure")
+        if calls:
+            latest = events[-2]
+            return dict(total_count=1, workflow_runs=[dict(row, id=43, created_at=latest["at"],
+                        display_title="digest-"+latest["key"])])
+        if case in {"other_run", "unknown_title"}:
+            title = "digest-" + "a"*64 if case == "other_run" else "研发云端交付"
+            return dict(total_count=1, workflow_runs=[dict(row, display_title=title)])
+        if case == "late_metadata":
+            row["display_title"] = ""
+        rows = [row] if case in {"still_running","successful","failed","duplicate","late_metadata"} else []
+        if case == "duplicate":
+            rows.append(dict(row, id=44))
+        return dict(total_count=len(rows)+int(case == "incomplete"), workflow_runs=rows)
+
+    client.api = read
+    if case == "response_lost":
+        assert submit()["status"] == "unknown"
+        assert not calls and events == [old]
+        return
+    if case != "still_active":
+        now += timedelta(days=1)
+    if case != "same_session":
+        client.run_id = "second"
+    client.budget.deadline = now + timedelta(seconds=540)
+    if case != "same_claim":
+        lease["key"] = "new"
+    if case != "expired_lease":
+        lease["lease_until"] = client.budget.deadline.isoformat()
+    events.append(dict(lease, event="task_claimed", run_id=client.run_id, issue=190))
+    if case == "released":
+        events.append(dict(event="task_released", claim_key=lease["key"]))
+    if case == "frozen":
+        events.append(dict(event="release_freeze"))
+    if case in {"never_sent", "failed", "other_run"}:
+        receipt = submit()
+        assert receipt["actions_run_id"] == 43 and len(calls) == 1
+        assert events[-2]["key"] != old["key"] and events[-2]["run_id"] == "second"
+        assert transfer.timestamp(events[-2]["until"]) == client.budget.deadline - timedelta(seconds=120)
+        assert submit() == receipt and len(calls) == 1
+    else:
+        with pytest.raises(DevelopmentError):
+            submit()
+        assert not calls and sum(e["event"] == "cloud_handoff" for e in events) == 1
