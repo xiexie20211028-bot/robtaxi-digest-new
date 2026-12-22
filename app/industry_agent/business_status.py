@@ -116,7 +116,10 @@ def verify_run_status(*, run: dict, repository: str, jobs: list[dict], agent_roo
             return None
         rows = (agent_root / day / "agent_events.jsonl").read_text(encoding="utf-8").splitlines()
         events = [json.loads(row) for row in rows if row.strip()]
-        if count != len(events) or any(not isinstance(event, dict) or not event for event in events):
+        if count != len(events) or any(
+                not isinstance(event, dict) or event.get("agent_run_id") != agent["agent_run_id"]
+                or event.get("verification_status") not in {"verified_primary", "verified_two_media"}
+                for event in events):
             return None
         if business == "success" and agent["technical_status"] not in {"success", "degraded", "partial_budget"}:
             return None

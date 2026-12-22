@@ -64,10 +64,12 @@ def prepare(date: str, root: Path, raw: Path, reports: Path, commit: str, run_id
         agent_report["status"] = "failed"
     agent_usable = valid and agent_report.get("status") in {"success", "success_empty", "degraded", "partial_budget"}
     # degraded 只有已核验事件才可使用；空且覆盖完整才是合法零产出。
+    readable_events = True
     try:
         agent_rows = read_jsonl(root / date / "agent_events.jsonl") if agent_usable else []
     except (OSError, ValueError):
         agent_rows = []
+        readable_events = False
         agent_usable = False
     agent_usable = agent_usable and (bool(agent_rows) or agent_report.get("status") == "success_empty")
     if agent_report.get("status") == "success_empty" and agent_rows:
@@ -97,7 +99,9 @@ def prepare(date: str, root: Path, raw: Path, reports: Path, commit: str, run_id
         route_status={"agent": agent_report.get("status", reason), "legacy": legacy_status},
         publication_status="ready" if available else "failed",
         agent_status_evidence=_agent_status_evidence(agent_report, date, commit, run_id)
-        if valid and profile in {"agent_domestic", "hybrid_domestic"} else {},
+        if (valid and readable_events and profile in {"agent_domestic", "hybrid_domestic"}
+            and agent_report.get("verified_event_count") == len(agent_rows)
+            and (not agent_rows or agent_usable)) else {},
     )
     return {"available": available, "agent_usable": agent_usable, "legacy_usable": legacy_usable, "notice": "".join(notices)}
 

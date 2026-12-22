@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from app.common import read_json, write_json, write_jsonl
+from app.common import read_json
+from app.common import write_json, write_jsonl
 from app.finalize_notify import _channel_payload, aggregate_notify_status, normalize_channel_status
 from app.health_issue import (
     build_alert_text,
@@ -806,7 +807,7 @@ def test_budget_empty_after_completed_audit_is_not_a_normal_empty_run(tmp_path, 
         assert "空产出（未证实正常）" in text and "覆盖审计未完成" not in text
     for mismatch in (dict(commit="b"*40),dict(workflow_run_id="456"),dict(github_run_attempt="2"),
                      dict(business_status="empty_covered"),dict(business_status="success"),
-                     dict(verified_event_count=1),dict(verified_event_count=-1)):
+                     dict(verified_event_count=1), dict(verified_event_count=None), dict(verified_event_count=-1)):
         result = replay(**mismatch)
         assert result["business_status"] == "unknown"
         assert result["delivery_status"] == "success" and result["health_status"] == "critical"
@@ -829,7 +830,7 @@ def test_compare_production_jobs_receipts_and_manifest(tmp_path, monkeypatch, te
                  verified_event_count=count, business_status=business)
     events = root / day / "agent_events.jsonl"
     write_json(root / day / "agent_run_report.json", agent)
-    write_jsonl(events, [{"event_id": "ev"}] * count)
+    write_jsonl(events, [{"event_id": "ev", "verification_status": "verified_primary", "agent_run_id": "research"}] * count)
     create_manifest(root, day, commit, run_id)
     path = tmp_path / "artifacts" / "reports" / day / "run_report.json"
     report = _write_complete_fixture(tmp_path)
