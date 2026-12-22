@@ -10,7 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.development_cycle import (assert_trusted_checkout, checkpoint, initialize_run,
-                                   load_policy, snapshot)
+                                   load_policy, release_task, saved_publication, snapshot)
 from app.development_policy import DevelopmentError, classify_change, digest, require
 from app.development_runtime import GitHub, repository_lock, run
 from scripts.development_delivery import delivery_lease, prepare_repair
@@ -152,6 +152,31 @@ def publish(client, policy, issue, prepare):
             "仅限正式分班运行")
     state = snapshot(client, policy, issue)
     task = next(t for t in state["tasks"] if t["number"] == issue)
+    previous = next((e for e in reversed(state["events"]) if e.get("event") == "task_claimed"
+                     and e.get("issue") == issue and e.get("run_id") == client.run_id), None)
+    proof = saved_publication(task, previous, base, policy, allow_test_only=True)
+    if proof and not prepare:
+        # 草稿已存在，禁止在恢复路径再次创建或推送。先确认仓库、当前分支、提交和主任务。
+        number = task["open_pr"]["number"]
+        pr = client.api(f"repos/{client.repo}/pulls/{number}")
+        head = proof["tests_passed"]["head_sha"]
+        require(pr["state"] == "open" and pr["draft"] and pr["number"] == number
+                and pr["head"]["repo"]["full_name"] == client.repo and pr["head"]["sha"] == head
+                and pr["head"]["ref"] == policy["branch_prefix"] + str(issue)
+                and pr["base"]["ref"] == "main" and pr["base"]["sha"] == base
+                and primary_task_reference_from_pr_body(pr["body"])[0] == issue,
+                "原草稿或版本发生变化，停止补记")
+        if "pr_created" not in proof:
+            require(delivery_lease(client, state["events"], issue)["key"] == previous["key"],
+                    "补记草稿时认领不符")
+            require(policy["pull_request_label"] in {v["name"] for v in pr["labels"]},
+                    "原草稿缺少交付标签")
+            checkpoint(client, policy, state, issue, {"event":"checkpoint", "stage":"pr_created",
+                       "head_sha":head, "summary":f"已核实远端原草稿 #{number}"})
+        released = release_task(client, policy, state, issue, "waiting_review")
+        return {"pr": task["open_pr"]["number"], "head_sha": head,
+                "upload":"verified", "tests_key":proof["tests_passed"]["key"], "released":released["key"],
+                "next":"dispatch"}
     lease = delivery_lease(client, state["events"], issue)
     contract = task["contract"]
     binding = digest(contract)
@@ -256,7 +281,9 @@ def publish(client, policy, issue, prepare):
         raise
     pr = draft(client, issue, branch, head, guard)
     record("pr_created", f"远端版本已确认，草稿 #{pr}")
-    return {"pr": pr, "head_sha": head, "upload": status, "tests": proof}
+    released = release_task(client, policy, state, issue, "waiting_review")
+    return {"pr": pr, "head_sha": head, "upload": status, "tests": proof,
+            "released":released["key"], "next":"dispatch"}
 
 
 if __name__ == "__main__":

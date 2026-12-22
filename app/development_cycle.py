@@ -102,6 +102,37 @@ def load_policy() -> dict:
     return policy
 
 
+def saved_publication(task, claim, base, policy, *, allow_test_only=False):
+    """只复用同一执行认领已测试并上传的原草稿。不能据此放行审核或合并。"""
+    pr = task.get("open_pr") or {}
+    head = pr.get("headRefOid")
+    if (not claim or claim.get("action") != "execute" or claim.get("issue") != task["number"]
+            or not claim.get("contract_digest") or claim["contract_digest"] != task.get("contract_digest")
+            or not head or not pr.get("isDraft") or not pr.get("number")
+            or pr.get("baseRefName") != "main" or pr.get("headRefName") != policy["branch_prefix"] + str(task["number"])
+            or task.get("state") != "OPEN" or task.get("blockers") or task.get("stale")
+            or set(task.get("labels", [])) & {policy["labels"]["paused"], policy["labels"]["human"]}):
+        return {}
+    rows = [e for e in task.get("events", []) if e.get("claim_key") == claim["key"]
+            and e.get("event") in {"checkpoint","run_failed"}]
+    if not rows or rows[-1].get("stage") not in ({"tests_passed","pr_created"} if allow_test_only else {"pr_created"}):
+        return {}
+    saved = {}
+    for e in rows:
+        stage = e.get("stage")
+        if stage not in {"tests_passed","pr_created"}:
+            continue
+        if (stage in saved or e.get("event") != "checkpoint" or e.get("head_sha") != head
+                or e.get("base_sha") != base or e.get("issue") != task["number"]
+                or e.get("contract_digest") != claim["contract_digest"] or e.get("run_id") != claim["run_id"]
+                or e.get("key") != f"checkpoint:{claim['key']}:{stage}:{head}"):
+            return {}
+        saved[stage] = e
+    if allow_test_only and list(saved) == ["tests_passed"]:
+        return saved
+    return saved if list(saved) == ["tests_passed", "pr_created"] else {}
+
+
 def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
     from app.development_budget import delivery_preview, pending_deliveries, failure_matches
     events = client.events()
@@ -397,6 +428,14 @@ def snapshot(client: GitHub, policy: dict, issue: int | None = None) -> dict:
             if proof and (proof["event"] == "contract" or proof.get("stage") == "blocked"):
                 task["resume_release"] = "planned" if proof["event"] == "contract" else "blocked"
                 selection["next_action"] = {"kind": "release", "issue": task["number"]}
+            elif lease.get("run_id") == client.run_id:
+                saved = saved_publication(task, lease, main, policy, allow_test_only=True)
+                if "pr_created" in saved:
+                    task["resume_release"] = "waiting_review"
+                    selection["next_action"] = {"kind":"release", "issue":task["number"]}
+                elif saved:
+                    task["resume_publish"] = True
+                    selection["next_action"] = {"kind":"execute", "issue":task["number"]}
     elif claimed and not budgeted(policy):
         numbers = {e["issue"] for e in claimed}
         require(len(numbers) == 1, "当天存在多个任务领取，需要对账")
@@ -686,6 +725,9 @@ def release_task(client: GitHub, policy: dict, state: dict, issue: int, stage: s
              "at": datetime.now(timezone.utc).isoformat()}
     if related:
         event["waiting_on_deliveries"] = related
+    if getattr(client, "lane", None) == "fault" and stage == "waiting_review":
+        if task.get("status") != "待验证":
+            set_status(client, issue, "待验证")
     if getattr(client, "lane", None) == "product":
         proof = proofs[-1]
         status = None
@@ -832,6 +874,18 @@ def checkpoint(client: GitHub, policy: dict, state: dict, issue: int, payload: d
         return checkpoint_contract(client, state, task, payload.get("contract"))
     now = datetime.now(timezone.utc)
     claim_event = active_claim(state.get("events", []) if budgeted(policy) else task.get("events", []), issue, now)
+    if (not claim_event and kind == "checkpoint" and payload.get("stage") in {"tests_passed","pr_created"}
+            and policy.get("split_dispatch") and getattr(client, "run_id", None)):
+        validate_progress_input(payload)
+        history = state.get("events", [])
+        previous = next((e for e in reversed(history) if e.get("event") == "task_claimed"
+                         and e.get("issue") == issue and e.get("run_id") == client.run_id), None)
+        saved = saved_publication(task, previous, state["main_sha"], policy)
+        if (saved and saved["pr_created"]["head_sha"] == payload.get("head_sha")
+                and any(e.get("event") == "task_released" and e.get("stage") == "waiting_review"
+                        and e.get("claim_key") == previous["key"] and e.get("run_id") == client.run_id
+                        and e.get("evidence_key") == saved["pr_created"]["key"] for e in history)):
+            return {**saved[payload["stage"]], "skipped":"同一草稿已保存并交回，继续派工"}
     require(bool(claim_event), "没有当前有效的任务租约")
     require_owner(client, claim_event)
     require(claim_event.get("contract_digest") == task.get("contract_digest") or
