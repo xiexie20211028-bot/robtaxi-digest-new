@@ -616,20 +616,31 @@ def _business_status(report: dict[str, Any] | None, run: dict[str, Any], date_te
         if not isinstance(evidence.get(key), str) or not evidence[key].strip():
             return "unknown"
     status = evidence.get("business_status")
-    if status == "empty_covered":
-        return "empty_audited"
-    if status in ("success", "empty_audited", "empty_uncovered", "failed"):
+    count = evidence.get("verified_event_count")
+    if type(count) is not int or count < 0:
+        return "unknown"
+    if status == "success":
+        return status if count and evidence["technical_status"] in {"success", "degraded", "partial_budget"} else "unknown"
+    if status in ("empty_covered", "empty_audited"):
+        return ("empty_audited" if not count and evidence["coverage_audit_status"] == "completed"
+                and evidence["technical_status"] in {"success", "success_empty"} else "unknown")
+    if status == "empty_uncovered" and not count:
+        return status
+    if status == "failed" and not count:
         return status
     return "unknown"
 
 
 def run_status_lines(report: dict[str, Any]) -> list[str]:
+    # 预算不足时，即使覆盖审计已执行，也可能没有足够证据证明当天确实没有新闻。
+    empty = ("空产出（覆盖审计未完成）" if report.get("coverage_audit_status") == "incomplete"
+             else "空产出（未证实正常）")
     labels = (
         ("delivery_status", "交付状态", {"success": "成功", "failed": "失败"}),
         ("health_status", "健康状态", {"healthy": "健康", "warning": "警告", "error": "错误", "critical": "严重故障"}),
         ("business_status", "业务状态", {
             "success": "成功", "failed": "失败", "empty_audited": "空产出（已完成覆盖审计）",
-            "empty_uncovered": "空产出（覆盖审计未完成）",
+            "empty_uncovered": empty,
         }),
     )
     return [
@@ -734,6 +745,10 @@ def build_health_report(
         health_status=overall_status,
         business_status=_business_status(report, health_report["run"], date_text),
     )
+    if health_report["business_status"] != "unknown":
+        proof = report["agent_status_evidence"]
+        health_report["coverage_audit_status"] = proof["coverage_audit_status"]
+        health_report["agent_technical_status"] = proof["technical_status"]
     repair_request: dict[str, Any] | None = None
     if overall_status != "healthy":
         repair_request = {

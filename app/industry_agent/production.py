@@ -12,12 +12,18 @@ from .import_events import import_events
 
 
 def _agent_status_evidence(report: dict, date: str, commit: str, run_id: str) -> dict:
-    # 交接清单由调用方验证，只传递状态和身份，不读取导入条数。
+    # 外层清单已验证。报告若另带身份也须与清单相符，不能用当前环境覆盖矛盾信息。
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if any(str(report[k]) != expected for k, expected in (
+        ("workflow_run_id", run_id), ("commit", commit), ("github_run_attempt", attempt),
+    ) if k in report):
+        return {}
     return {
         "run_date": date,
         "commit_sha": commit,
         "github_run_id": run_id,
-        "github_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        "github_run_attempt": attempt,
+        "verified_event_count": report.get("verified_event_count"),
         "agent_run_id": report.get("agent_run_id"),
         "technical_status": report.get("technical_status"),
         "business_status": report.get("business_status"),
