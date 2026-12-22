@@ -116,6 +116,35 @@ def _live_verified(delivery: dict, event: dict) -> bool:
         return False
 
 
+def cloud_stages(events, run_id):
+    """跨班交付只在补记的班次披露一次，保留真实合并日期。"""
+    mine = [e for e in events if e.get("run_id") == run_id]
+    handoffs = {e["key"]: e for e in mine if e.get("event") == "cloud_handoff"}
+    sent = {e["issue"] for e in mine if e.get("event") == "cloud_dispatched"
+            and e.get("actions_run_id") and handoffs.get(e.get("handoff"), {}).get("issue") == e["issue"]}
+    unconfirmed = {e["issue"] for e in handoffs.values() if e.get("protocol") == "github-v2"} - sent
+    receipts = []
+    for claim in mine:
+        target = claim.get("recover_delivery")
+        if claim.get("event") != "task_claimed" or not target or claim.get("action") != "delivery":
+            continue
+        for delivery in events:
+            if delivery.get("event") != "delivery" or not all(delivery.get(k) == v for k,v in target.items()):
+                continue
+            cloud = delivery.get("cloud") or {}
+            if not cloud.get("actions_run_id") or not any(
+                h.get("event") == "cloud_handoff" and h["key"] == cloud.get("handoff")
+                and h.get("run_id") == cloud.get("run_id") and h["reservation"] == delivery["key"]
+                and h["issue"] == claim["issue"] for h in events):
+                continue
+            if any(old.get("event") == "run_outcome" and old.get("run_id") != run_id
+                   and any(r["merge_sha"] == delivery["merge_sha"] for r in
+                           old.get("result", {}).get("cloud_recovered", [])) for old in events):
+                continue
+            receipts.append(dict(cloud, issue=claim["issue"], merge_sha=delivery["merge_sha"], at=delivery["at"]))
+    return dict(dispatched_here=sorted(sent), dispatch_unknown=sorted(unconfirmed), cloud_recovered=receipts)
+
+
 def progress_evidence(tasks: list[dict], events: list[dict], run_started: dict, now: datetime) -> list[dict]:
     """只统计本轮绑定动作；GitHub实际人工合并单列，快照差异不是开发证据。"""
     start, run_id = timestamp(run_started["at"]), run_started["run_id"]
@@ -464,6 +493,7 @@ def build_outcome(*, policy: dict, state: dict, decision: dict, receipt: dict, e
         heads = {t["number"]: (t.get("open_pr") or t.get("awaiting_production") or {}).get("headRefOid")
                  for t in tasks}
         handoffs = {e["key"]:e for e in mine if e.get("event") == "cloud_handoff"}
+        result.update(cloud_stages(events, run_id))
         result.update(
             claimed_here=sorted({e["issue"] for e in mine if e.get("event") == "task_claimed"}),
             uploaded_here=sorted({e["issue"] for e in evidence if e["stage"] == "pr_created"
