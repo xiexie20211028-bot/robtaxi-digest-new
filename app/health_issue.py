@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from .common import read_json, write_json
+from .self_check import run_status_lines
 
 API_ROOT = "https://api.github.com"
 MANAGED_LABELS = {
@@ -242,6 +243,7 @@ def build_issue_body(
         "## Robtaxi 自动运行自检事件",
         "",
         f"- 状态：`{(incident or {}).get('severity', health.get('overall_status', ''))}`",
+        *(f"- {line}" for line in run_status_lines(health)),
         f"- 统计日期：`{health.get('date_bj', '')}`",
         f"- request_id：`{health.get('request_id', '')}`",
         f"- commit：`{run.get('commit_sha', '')}`",
@@ -307,6 +309,7 @@ def build_alert_text(
                 f"Robtaxi 运行自检：{str(health.get('overall_status', '')).upper()}",
                 f"统计日期：{health.get('date_bj', '')}",
                 f"request_id：{health.get('request_id', '')}",
+                *run_status_lines(health),
             ]
         )
         for item in health.get("findings", [])[:5]:
