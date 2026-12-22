@@ -179,6 +179,8 @@ def _lane_digest(lane: str, runs: list[dict], steps: list[str]) -> tuple[list[st
     planned.update(n for r in runs for n in r.get("intake_ready", []))
     coded = {n for r in runs for n in r.get("developed_issues", [])}
     merged = {n for r in runs for n in r["merged_issues"]}
+    merged.update(item["issue"] for r in runs for item in r.get("cloud_recovered", [])
+                  if timestamp(item["at"]).astimezone(BEIJING).date().isoformat() == r["day"])
     requeued = {n for r in runs for n in r.get("requeued", [])}
     waiting = set(last["waiting_production"]) - requeued
     verified = {n for r in runs for n in r["online_verified"]} - waiting - requeued
@@ -284,11 +286,17 @@ def channel_summary(events, day):
 
 def stage_summary(rows):
     parts = []
+    recovered = {r["issue"] for row in rows for r in row.get("cloud_recovered", [])}
     for key, title in (("claimed_here","领取"),("uploaded_here","上传"),("reviewed_here","审核通过"),
+                       ("dispatched_here","已发起云端交付"),("dispatch_unknown","交接待核实"),
                        ("transferred_here","云端接收"),("observed_here","生产已采用"),("manual_here","人工协助")):
         numbers = {n for r in rows for n in r.get(key, [])}
+        if key in {"dispatched_here", "dispatch_unknown"}:
+            numbers -= recovered
         if numbers:
             parts.append(title + _numbers(numbers))
+    if recovered:
+        parts.append("已核实云端合并" + _numbers(recovered))
     waiting = {}
     for r in rows:
         for item in r.get("observations", []):
