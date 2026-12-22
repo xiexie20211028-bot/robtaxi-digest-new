@@ -67,15 +67,23 @@ def check_run(run, handoff, policy):
         raise PendingIdentity("工作流身份待核实：" + ",".join(missing))
 
 
-def unique_run(client, handoff, expected_id=None):
+def unique_run(client, handoff, expected_id=None, *, allow_absent=False):
     """按交接日取完整清单，不能靠最近一页或同名标题授权。"""
     day = timestamp(handoff["at"]).astimezone(timezone.utc).date()
     path = f"repos/{client.repo}/actions/workflows/{WORKFLOW}/runs"
     data = client.api(f"{path}?branch=main&event=workflow_dispatch&created={day}&per_page=100")
     rows = data["workflow_runs"]
-    require(len(rows) == data["total_count"], "交接运行清单不完整")
+    require(isinstance(rows, list) and type(data.get("total_count")) is int
+            and len(rows) == data["total_count"] and all(isinstance(r, dict) for r in rows),
+            "交接运行清单不完整")
     matches = [r for r in rows if r.get("display_title") == "digest-" + handoff["key"]]
     if not matches:
+        # 只在旧授权结束后的对账中区分“确实没有”和“标题/身份暂不可查”。
+        if allow_absent and expected_id is None and all(
+                re.fullmatch(r"digest-[0-9a-f]{64}", r.get("display_title") or "")
+                and type(r.get("id")) is int and r["id"] > 0 for r in rows):
+            require(len({r["id"] for r in rows}) == len(rows), "交接清单含重复运行")
+            return None
         raise PendingIdentity("尚未查到交接运行编号")
     require(len(matches) == 1, "同一交接对应多次运行")
     row = matches[0]
@@ -101,6 +109,28 @@ def confirm_run(client, handoff, run_id, now):
             time.sleep(delay)
 
 
+def require_fresh_handoff(client, previous, result, lease, now):
+    from .development_cycle import active_claim
+
+    issue = result["issue"]
+    # POST 前中断与响应丢失无法靠本地异常区分。旧授权失效后也只允许新班次接续。
+    require(previous["issue"] == issue and previous["run_id"] != client.run_id
+            and previous["base_sha"] == result["base_sha"]
+            and previous["claim_key"] != lease["key"]
+            and timestamp(previous["at"]) < timestamp(previous["until"]) <= now
+            and timestamp(lease["lease_until"]) > now, "交接缺少新的有效认领")
+    records = client.events()
+    live = active_claim(records, issue, datetime.now(timezone.utc))
+    require(live and live.get("run_id") == client.run_id
+            and all(live.get(k) == lease[k] for k in ("key", "action", "contract_digest", "lease_until"))
+            and not any(e.get("event") == "release_freeze" and not e.get("resolved") for e in records),
+            "当前认领已失效或发布已冻结")
+    require(not any(e.get("event") in {"cloud_dispatched", "cloud_accepted"}
+                    and e.get("handoff") == previous["key"] for e in records),
+            "已有交接回执但未查到运行，需核对")
+    require(not active(records, issue, now), "已有云端交接")
+
+
 def submit(client, lease, pr, result, reservation):
     events = client.events()
     issue = result["issue"]
@@ -122,13 +152,18 @@ def submit(client, lease, pr, result, reservation):
                          and h.get("protocol") == PROTOCOL and h.get("pr") == pr["number"]
                          and h.get("head_sha") == result["head_sha"]), None)
         if previous:
-            past = unique_run(client, previous)
-            validate_dispatch(events, previous, past["id"])
-            require(past.get("status") == "completed" and past.get("conclusion") in
-                    {"failure", "cancelled", "timed_out", "skipped", "startup_failure"},
-                    "上次交付尚未核清，停止重新发起")
+            past = unique_run(client, previous, allow_absent=True)
+            if past is None:
+                require_fresh_handoff(client, previous, result, lease, now)
+            else:
+                validate_dispatch(events, previous, past["id"])
+                require(past.get("status") == "completed" and past.get("conclusion") in
+                        {"failure", "cancelled", "timed_out", "skipped", "startup_failure"},
+                        "上次交付尚未核清，停止重新发起")
             current = client.api(f"repos/{client.repo}/pulls/{pr['number']}")
-            require(current.get("merged") is False and current["state"] == "open"
+            require(current.get("number") == pr["number"] and current.get("auto_merge") is None
+                    and current.get("merged") is False and current["state"] == "open"
+                    and current["base"]["ref"] == "main"
                     and current["head"]["sha"] == result["head_sha"]
                     and current["base"]["sha"] == result["base_sha"] and current["draft"] is False,
                     "原 PR 状态不明，先核对实际合并")
