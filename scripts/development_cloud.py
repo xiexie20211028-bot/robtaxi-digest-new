@@ -15,7 +15,7 @@ from app.development_policy import DevelopmentError, digest, require, timestamp
 from app.development_project_gate import is_ready_gate_check
 from app.development_recovery import latest_required_checks
 from app.development_runtime import GitHub, run
-from app.development_transfer import check_run, review_key
+from app.development_transfer import PROTOCOL, check_run, confirm_run, review_key, validate_dispatch
 from scripts.validate_development_delivery import github_gate
 from scripts.validate_project_task import primary_task_reference_from_pr_body
 
@@ -55,6 +55,9 @@ def authority(events, key, run_id, now):
 def bind_handoff(h, reservation, events, key):
     identity = {k: h[k] for k in ("issue", "head_sha", "base_sha", "contract_digest", "pr",
                                    "lane", "run_id", "review", "claim_key", "reservation")}
+    if "protocol" in h:
+        require(h["protocol"] == PROTOCOL, "未知交接协议")
+        identity["protocol"] = PROTOCOL
     require(digest(identity) == key, "交接标识与正式内容不一致")
     require(all(re.fullmatch("[0-9a-f]{40}", h[k]) for k in ("base_sha", "head_sha"))
             and type(h["pr"]) is int and h["pr"] > 0 and type(h["issue"]) is int and h["issue"] > 0,
@@ -104,11 +107,14 @@ def merge_once(client, h, receipt, now):
     start = now()
     require((timestamp(h["until"]) - start).total_seconds() > 30, "交接剩余时间不足")
     receipt.update(stage="attempt", attempted_at=start.isoformat(), merged=None)
+    message = f"Refs #{h['issue']}\n\nDigest-Handoff: {h['key']}"
+    if h.get("protocol") == PROTOCOL:
+        message += f"\nDigest-Run: {receipt['actions_run_id']}"
     try:
         run(["gh", "api", "--method", "PUT", endpoint + "/merge", "--input", "-"],
             stdin=json.dumps({"sha": h["head_sha"], "merge_method": "squash",
                               "commit_title": f"自动交付任务 #{h['issue']} (#{h['pr']})",
-                              "commit_message": f"Refs #{h['issue']}\n\nDigest-Handoff: {h['key']}"}),
+                              "commit_message": message}),
             timeout=25, env={"PATH": os.environ["PATH"], "GH_TOKEN": os.environ["GH_TOKEN"]})
     except (DevelopmentError, OSError):
         receipt["response_lost_or_rejected"] = True
@@ -166,20 +172,26 @@ def execute(client, key, run_id, base, receipt):
     bind_handoff(h, reserve, events, key)
     require(base == h["base_sha"] == client.main_sha() == run(["git","rev-parse","HEAD"],cwd=ROOT).strip(),
             "工作流必须来自已审核 main")
-    workflow = client.api(f"{prefix}/actions/runs/{run_id}")
-    check_run(workflow, h, client.policy)
-    require(workflow["id"] == run_id and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
+    require(os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == "refs/heads/main" and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
             and os.environ["GITHUB_REPOSITORY"] == client.repo, "禁止重跑交接或从其他入口发起")
     endpoint = f"{prefix}/pulls/{h['pr']}"
-    receipt.update(pr=h["pr"], issue=h["issue"], head_sha=h["head_sha"], base_sha=base, stage="waiting")
+    independent = h.get("protocol") == PROTOCOL
+    if independent:
+        validate_dispatch(events, h, run_id)
+        confirm_run(client, h, run_id, now)
+    else:
+        workflow = client.api(f"{prefix}/actions/runs/{run_id}")
+        check_run(workflow, h, client.policy)
+        require(workflow["id"] == run_id and accepted, "旧版交接缺少本机确认")
+    require(now() < timestamp(h["until"]), "交接已过期")
+    receipt.update(pr=h["pr"], issue=h["issue"], head_sha=h["head_sha"], base_sha=base,
+                   actions_run_id=run_id, accepted_at=now().isoformat(), stage="waiting_checks")
     while now() < timestamp(h["until"]):
-        if accepted and passing(client, h):
+        if passing(client, h):
             break
         time.sleep(min(15, max(0, (timestamp(h["until"])-now()).total_seconds())))
-        if not accepted:
-            _, _, accepted = authority(client.events(), key, run_id, now())
-    require(accepted and now() < timestamp(h["until"]), "交接未确认或等待超时")
+    require(now() < timestamp(h["until"]), "检查等待超时")
     require(re.fullmatch("[a-f0-9]{40}", h["head_sha"]), "无效提交")
     run(["git","-c","credential.helper=!gh auth git-credential","fetch","--no-tags","origin",h["head_sha"]], cwd=ROOT)
     events = client.events()
@@ -195,7 +207,10 @@ def execute(client, key, run_id, base, receipt):
     require(passing(client, h), "最新检查未通过")
     validate(reader, h, events, reserve, client.api(endpoint))
     events = client.events()
-    require(authority(events, key, run_id, now()) == (h, reserve, True), "交接发生变化")
+    require(authority(events, key, run_id, now()) == (h, reserve, accepted), "交接发生变化")
+    if independent:
+        validate_dispatch(events, h, run_id)
+        confirm_run(client, h, run_id, now)
     require(daily_seconds(events, now()) <= client.policy["daily_runtime_seconds"]
             and client.main_sha() == base, "正式版本或预算已变化")
     bind_handoff(h, reserve, events, key)
@@ -211,5 +226,12 @@ if __name__ == "__main__":
     receipt = dict(handoff=key, actions_run_id=run_id, stage="checking")
     try:
         execute(GitHub(load_policy()),key,run_id,os.environ["GITHUB_SHA"],receipt)
+    except DevelopmentError as exc:
+        # 归档固定诊断，不能把凭据、外部响应或完整命令复制到产物。
+        reason = str(exc)
+        receipt["error"] = reason if reason.startswith(("工作流身份", "交接运行", "同一交接", "尚未查到")) else "交付未确认，核对运行日志"
+        if "attempted_at" not in receipt:
+            receipt["stage"] = "rejected"
+        raise
     finally:
         Path(os.environ["RUNNER_TEMP"],"delivery.json").write_text(json.dumps(receipt))
