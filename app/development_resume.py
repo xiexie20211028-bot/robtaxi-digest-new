@@ -18,7 +18,14 @@ def recovery_state(client, task, history, main, failures):
     tests = [e for e in history if e.get("stage") == "tests_passed" and e.get("event") == "checkpoint"
              and e.get("issue") == task["number"] and e.get("head_sha") == head and e.get("run_id")
              and e.get("contract_digest") == task["contract_digest"]]
-    if not tests:
+    # 草稿已建但上传流程没有完成。新班次用新认领重测并复用原申请，不借旧认领补写。
+    tested = tests[-1] if tests else {}
+    incomplete = (pr.get("isDraft") and tested.get("base_sha") == main and tested.get("claim_key")
+                  and tested.get("run_id") != client.run_id
+                  and not any(e.get("event") == "checkpoint" and e.get("stage") == "pr_created"
+                              and e.get("claim_key") == tested["claim_key"] and e.get("head_sha") == head
+                              and e.get("contract_digest") == task["contract_digest"] for e in history))
+    if not tests or incomplete:
         task["retest_required"] = True
         task["review_needed"] = False
         retry = True
