@@ -60,3 +60,48 @@ def test_two_repairs_do_not_restart_with_new_shift():
     p.repair_allowed(task,"changed",policy)
     with pytest.raises(p.DevelopmentError):
         p.repair_allowed(dict(task,repair_attempts=2),"changed",policy)
+
+
+@pytest.mark.parametrize("interrupted", ["after_draft", "after_proof"])
+def test_saved_publication_resumes_once_without_new_checkpoint(monkeypatch, tmp_path, interrupted):
+    from test_split_dispatch import planned_board
+    from app import development_cycle as cycle
+    from app.development_dispatch import dispatch_work
+    b, _ = planned_board(monkeypatch, 65)
+    lease = dispatch_work(b, b, b.policy, tmp_path)["handoff"]["claim"]
+    head = "b" * 40
+    payload = dict(event="checkpoint", summary="已测试并提交原草稿", head_sha=head)
+    for stage in ("tests_passed", "pr_created"):
+        if stage != "pr_created" or interrupted == "after_proof":
+            cycle.checkpoint(b, b.policy, cycle.snapshot(b, b.policy,65), 65, dict(payload, stage=stage))
+    pr = dict(number=238,body="Primary task: Refs #65",headRefName=b.policy["branch_prefix"]+"65",
+              headRefOid=head,baseRefName="main",isDraft=True,createdAt=lease["at"],state="OPEN")
+    b.pulls = lambda: [pr]
+    b.issue_pulls = lambda _: [pr]
+    state = cycle.snapshot(b,b.policy)
+    if interrupted == "after_proof":
+        assert state["next_action"] == {"kind":"release","issue":65}
+        assert state["tasks"][0]["resume_release"] == "waiting_review"
+    else:
+        assert state["next_action"] == {"kind":"execute","issue":65}
+        assert state["tasks"][0]["resume_publish"]
+    b.api = lambda path: dict(number=238,state="open",draft=True,body=pr["body"],
+        head=dict(repo=dict(full_name=b.repo),sha=head,ref=pr["headRefName"]),
+        base=dict(ref="main",sha=b.main_sha()),labels=[{"name":b.policy["pull_request_label"]}])
+    monkeypatch.setattr(p, "assert_trusted_checkout", lambda _: b.main_sha())
+    for _ in range(2):
+        receipt = p.publish(b,b.policy,65,False)
+        assert receipt["released"] == "release:"+lease["key"]
+        assert receipt["pr"] == 238 and receipt["upload"] == "verified"
+    assert b.row["status"] == "待验证"
+    for book in (b.events(), b.events(65)):
+        assert sum(e["event"]=="task_released" for e in book)==1
+    before = len(b.events(65))
+    for stage in ("tests_passed","pr_created"):
+        assert cycle.checkpoint(b,b.policy,cycle.snapshot(b,b.policy,65),65,dict(payload,stage=stage))["skipped"]
+    assert len(b.events(65)) == before
+    pr["headRefOid"] = "d"*40
+    with pytest.raises(p.DevelopmentError):
+        p.publish(b,b.policy,65,False)
+    with pytest.raises(p.DevelopmentError):
+        cycle.checkpoint(b,b.policy,cycle.snapshot(b,b.policy,65),65,dict(payload,stage="pr_created"))
