@@ -11,6 +11,26 @@ from .handoff import validate_manifest, validate_legacy_manifest
 from .import_events import import_events
 
 
+def _agent_status_evidence(report: dict, date: str, commit: str, run_id: str) -> dict:
+    # 外层清单已验证。报告若另带身份也须与清单相符，不能用当前环境覆盖矛盾信息。
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if any(str(report[k]) != expected for k, expected in (
+        ("workflow_run_id", run_id), ("commit", commit), ("github_run_attempt", attempt),
+    ) if k in report):
+        return {}
+    return {
+        "run_date": date,
+        "commit_sha": commit,
+        "github_run_id": run_id,
+        "github_run_attempt": attempt,
+        "verified_event_count": report.get("verified_event_count"),
+        "agent_run_id": report.get("agent_run_id"),
+        "technical_status": report.get("technical_status"),
+        "business_status": report.get("business_status"),
+        "coverage_audit_status": report.get("coverage_audit_status"),
+    }
+
+
 def prepare(date: str, root: Path, raw: Path, reports: Path, commit: str, run_id: str,
             legacy_status: str, profile: str = "hybrid_domestic") -> dict:
     valid, reason = validate_manifest(root, date, commit, run_id)
@@ -44,10 +64,12 @@ def prepare(date: str, root: Path, raw: Path, reports: Path, commit: str, run_id
         agent_report["status"] = "failed"
     agent_usable = valid and agent_report.get("status") in {"success", "success_empty", "degraded", "partial_budget"}
     # degraded 只有已核验事件才可使用；空且覆盖完整才是合法零产出。
+    readable_events = True
     try:
         agent_rows = read_jsonl(root / date / "agent_events.jsonl") if agent_usable else []
     except (OSError, ValueError):
         agent_rows = []
+        readable_events = False
         agent_usable = False
     agent_usable = agent_usable and (bool(agent_rows) or agent_report.get("status") == "success_empty")
     if agent_report.get("status") == "success_empty" and agent_rows:
@@ -68,7 +90,19 @@ def prepare(date: str, root: Path, raw: Path, reports: Path, commit: str, run_id
     if not legacy_usable:
         notices = ["本期 Legacy 采集未完成，仅采用可用 Agent 研究结果，海外覆盖可能缺失。"] if agent_usable else ["本期两条发现路线均未完成，日报更新失败。"]
     available = legacy_usable or agent_usable
-    patch_report(report_file, active_profile=profile, agent_import_status=imported["status"], agent_imported_count=imported["imported"], domestic_agent_notice="".join(notices), route_status={"agent": agent_report.get("status", reason), "legacy": legacy_status}, publication_status="ready" if available else "failed")
+    patch_report(
+        report_file,
+        active_profile=profile,
+        agent_import_status=imported["status"],
+        agent_imported_count=imported["imported"],
+        domestic_agent_notice="".join(notices),
+        route_status={"agent": agent_report.get("status", reason), "legacy": legacy_status},
+        publication_status="ready" if available else "failed",
+        agent_status_evidence=_agent_status_evidence(agent_report, date, commit, run_id)
+        if (valid and readable_events and profile in {"agent_domestic", "hybrid_domestic"}
+            and agent_report.get("verified_event_count") == len(agent_rows)
+            and (not agent_rows or agent_usable)) else {},
+    )
     return {"available": available, "agent_usable": agent_usable, "legacy_usable": legacy_usable, "notice": "".join(notices)}
 
 

@@ -19,6 +19,7 @@ REPAIR_SCHEMA_VERSION = "robtaxi-repair-request-v1"
 SEVERITY_ORDER = {"healthy": 0, "warning": 1, "error": 2, "critical": 3}
 CORE_STAGES = ("fetch", "parse", "filter", "enrich", "summarize", "editorial_digest", "render")
 SAFE_NOTIFY_STATUSES = {"success", "already_sent"}
+DELIVERY_FAILURE_STATUSES = {"failure", "failed", "cancelled", "timed_out", "skipped"}
 
 
 @dataclass(frozen=True)
@@ -588,6 +589,66 @@ def evaluate_health(
     return findings, metrics
 
 
+def _delivery_status(run: dict[str, Any]) -> str:
+    stages = [run["build_status"], run["test_status"], run["deploy_status"]]
+    if run["notify_expected"]:
+        stages.append(run["notify_job_status"])
+        for channel in ("feishu_status", "wecom_status"):
+            status = run[channel]
+            stages.append("success" if status in SAFE_NOTIFY_STATUSES else status)
+    if any(status in DELIVERY_FAILURE_STATUSES for status in stages):
+        return "failed"
+    if all(status == "success" for status in stages):
+        return "success"
+    return "unknown"
+
+
+def _business_status(report: dict[str, Any] | None, run: dict[str, Any], date_text: str) -> str:
+    evidence = report.get("agent_status_evidence") if isinstance(report, dict) else None
+    if not isinstance(evidence, dict):
+        return "unknown"
+    for key in ("commit_sha", "github_run_id", "github_run_attempt"):
+        if not run[key] or evidence.get(key) != run[key]:
+            return "unknown"
+    if evidence.get("run_date") != date_text:
+        return "unknown"
+    for key in ("agent_run_id", "technical_status", "coverage_audit_status"):
+        if not isinstance(evidence.get(key), str) or not evidence[key].strip():
+            return "unknown"
+    status = evidence.get("business_status")
+    count = evidence.get("verified_event_count")
+    if type(count) is not int or count < 0:
+        return "unknown"
+    if status == "success":
+        return status if count and evidence["technical_status"] in {"success", "degraded", "partial_budget"} else "unknown"
+    if status in ("empty_covered", "empty_audited"):
+        return ("empty_audited" if not count and evidence["coverage_audit_status"] == "completed"
+                and evidence["technical_status"] in {"success", "success_empty"} else "unknown")
+    if status == "empty_uncovered" and not count:
+        return status
+    if status == "failed" and not count:
+        return status
+    return "unknown"
+
+
+def run_status_lines(report: dict[str, Any]) -> list[str]:
+    # 预算不足时，即使覆盖审计已执行，也可能没有足够证据证明当天确实没有新闻。
+    empty = ("空产出（覆盖审计未完成）" if report.get("coverage_audit_status") == "incomplete"
+             else "空产出（未证实正常）")
+    labels = (
+        ("delivery_status", "交付状态", {"success": "成功", "failed": "失败"}),
+        ("health_status", "健康状态", {"healthy": "健康", "warning": "警告", "error": "错误", "critical": "严重故障"}),
+        ("business_status", "业务状态", {
+            "success": "成功", "failed": "失败", "empty_audited": "空产出（已完成覆盖审计）",
+            "empty_uncovered": empty,
+        }),
+    )
+    return [
+        f"{label}：{values.get(str(report[key]), '未知')}"
+        for key, label, values in labels if key in report
+    ]
+
+
 def build_health_report(
     *,
     date_text: str,
@@ -679,6 +740,15 @@ def build_health_report(
         },
     }
 
+    health_report.update(
+        delivery_status=_delivery_status(health_report["run"]),
+        health_status=overall_status,
+        business_status=_business_status(report, health_report["run"], date_text),
+    )
+    if health_report["business_status"] != "unknown":
+        proof = report["agent_status_evidence"]
+        health_report["coverage_audit_status"] = proof["coverage_audit_status"]
+        health_report["agent_technical_status"] = proof["technical_status"]
     repair_request: dict[str, Any] | None = None
     if overall_status != "healthy":
         repair_request = {
@@ -717,6 +787,7 @@ def render_health_markdown(report: dict[str, Any]) -> str:
         f"# Robtaxi 运行自检：{report['date_bj']}",
         "",
         f"- 总体状态：**{status_labels.get(str(report['overall_status']), report['overall_status'])}**",
+        *(f"- {line}" for line in run_status_lines(report)),
         f"- request_id：`{report['request_id']}`",
         f"- GitHub Run：{report.get('run', {}).get('run_url', '') or '本地运行'}",
         "",
@@ -783,6 +854,11 @@ def write_internal_failure_report(args: argparse.Namespace, exc: Exception) -> P
         "findings": [asdict(finding)],
         "source_report": {"path": "", "sha256": "", "available": False},
     }
+    health_report.update(
+        delivery_status=_delivery_status(health_report["run"]),
+        health_status="critical",
+        business_status="unknown",
+    )
     out_dir = Path(args.out).expanduser().resolve() / str(args.date)
     ensure_dir(out_dir)
     health_json = out_dir / "health_report.json"

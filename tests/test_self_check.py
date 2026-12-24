@@ -6,9 +6,11 @@ from pathlib import Path
 
 import pytest
 
+from app.common import read_json
 from app.common import write_json, write_jsonl
 from app.finalize_notify import _channel_payload, aggregate_notify_status, normalize_channel_status
 from app.health_issue import (
+    build_alert_text,
     build_incidents,
     build_issue_body,
     find_issue_for_incident,
@@ -17,11 +19,14 @@ from app.health_issue import (
     stale_pending_issues,
     sync_health_issue,
 )
+from app.industry_agent.handoff import create_legacy_manifest, create_manifest
+from app.industry_agent.production import prepare
 from app.report import default_report, empty_stage_funnel
 from app.self_check import (
     build_health_report,
     classify_source_failure_rate,
     classify_summary_fallback_rate,
+    render_health_markdown,
     write_internal_failure_report,
 )
 
@@ -111,6 +116,92 @@ def _build(root: Path, config: dict | None = None, **overrides: object) -> tuple
     }
     args.update(overrides)
     return build_health_report(**args)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, "success"),
+        ({"build_status": "failure"}, "failed"),
+        ({"test_status": "unknown"}, "unknown"),
+        ({"deploy_status": "cancelled"}, "failed"),
+        ({"notify_job_status": "unknown"}, "unknown"),
+        ({"notify_job_status": "failure"}, "failed"),
+        ({"notify_job_status": "skipped", "notify_expected": False}, "success"),
+        ({"feishu_status": "failed"}, "failed"),
+        ({"wecom_status": "unknown"}, "unknown"),
+        ({"wecom_status": "skipped"}, "failed"),
+    ],
+)
+def test_delivery_status_from_jobs_and_channels(tmp_path, overrides, expected):
+    _write_complete_fixture(tmp_path)
+    health, _ = _build(tmp_path, **overrides)
+    assert health["delivery_status"] == expected
+    assert health["health_status"] == health["overall_status"]
+    assert health["business_status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("status", "business", "expected"),
+    [
+        ("degraded", "empty_uncovered", "empty_uncovered"),
+        ("success_empty", "empty_covered", "empty_audited"),
+        ("success_empty", None, "unknown"),
+        ("failed", "failed", "failed"),
+    ],
+)
+def test_same_run_agent_evidence_reaches_health_without_changing_incidents(
+    tmp_path, monkeypatch, status, business, expected,
+):
+    day, commit, run_id = "2026-07-24", "a" * 40, "123"
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    report = _write_complete_fixture(tmp_path)
+    artifacts = tmp_path / "artifacts"
+    handoff = tmp_path / "agent"
+    report_path = artifacts / "reports" / day / "run_report.json"
+    report["collection_date"] = day
+    report["source_stats"][0]["request_success_count"] = 1
+    write_json(report_path, report)
+    create_legacy_manifest(artifacts, day, commit, run_id)
+    agent = {
+        "status": status, "run_date": day, "agent_run_id": "research",
+        "technical_status": status, "verified_event_count": 0,
+        "coverage_audit_status": "completed" if business == "empty_covered" else "incomplete",
+    }
+    if business is not None:
+        agent["business_status"] = business
+    write_json(handoff / day / "agent_run_report.json", agent)
+    write_jsonl(handoff / day / "agent_events.jsonl", [])
+    create_manifest(handoff, day, commit, run_id)
+    result = prepare(day, handoff, artifacts / "raw", artifacts / "reports", commit, run_id, "success")
+    assert result["available"] and result["agent_usable"] == (status == "success_empty")
+    assert read_json(report_path)["agent_status_evidence"]["business_status"] == business
+
+    health, repair = _build(tmp_path, fixture_severity="critical")
+    different_attempt, _ = _build(tmp_path, github_run_attempt="2", fixture_severity="critical")
+    assert health["business_status"] == expected
+    assert different_attempt["business_status"] == "unknown"
+    assert health["delivery_status"] == "success"
+    assert health["health_status"] == health["overall_status"] == repair["overall_status"] == "critical"
+    assert health["codex_required"]
+    assert build_incidents(health) == build_incidents(different_attempt)
+    if expected == "empty_uncovered":
+        for display in (
+            render_health_markdown(health),
+            build_issue_body(health, repair, "health"),
+            build_alert_text(health, [], []),
+        ):
+            assert "交付状态：成功" in display
+            assert "健康状态：严重故障" in display
+            assert "业务状态：空产出（覆盖审计未完成）" in display
+
+    # 恢复合法的 Legacy 交接校验，保留上一轮字段以验证过期证据被清除。
+    create_legacy_manifest(artifacts, day, commit, run_id)
+    create_manifest(handoff, day, commit, "other-run")
+    result = prepare(day, handoff, artifacts / "raw", artifacts / "reports", commit, run_id, "success")
+    assert result["available"] and not result["agent_usable"]
+    assert read_json(report_path)["agent_status_evidence"] == {}
+    assert _build(tmp_path)[0]["business_status"] == "unknown"
 
 
 @pytest.mark.parametrize(
@@ -687,6 +778,82 @@ def test_internal_self_check_failure_still_writes_critical_artifacts(tmp_path: P
     repair = json.loads((out_dir / "repair_request.json").read_text(encoding="utf-8"))
     assert health["overall_status"] == "critical"
     assert health["request_id"] == "rh_456_2"
+    assert (health["delivery_status"], health["health_status"], health["business_status"]) == (
+        "success", "critical", "unknown",
+    )
     assert repair["request_id"] == "rh_456_2"
     assert "secret-value" not in json.dumps(health)
     assert "overall_status=critical" in (tmp_path / "github_output.txt").read_text(encoding="utf-8")
+
+
+def test_budget_empty_after_completed_audit_is_not_a_normal_empty_run(tmp_path, monkeypatch):
+    from app.industry_agent.production import _agent_status_evidence
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    report = _write_complete_fixture(tmp_path)
+    day, commit, run_id = "2026-07-24", "a" * 40, "123"
+    agent = dict(agent_run_id="research", workflow_run_id=run_id, commit=commit,
+                 technical_status="partial_budget", coverage_audit_status="completed",
+                 verified_event_count=0, business_status="empty_uncovered")
+    path = tmp_path / "artifacts" / "reports" / day / "run_report.json"
+    def replay(**changes):
+        report["agent_status_evidence"] = _agent_status_evidence(dict(agent, **changes), day, commit, run_id)
+        write_json(path, report)
+        return _build(tmp_path, fixture_severity="critical")[0]
+    health = replay()
+    assert (health["delivery_status"],health["health_status"],health["business_status"]) == (
+        "success", "critical", "empty_uncovered")
+    assert health["coverage_audit_status"] == "completed"
+    for text in (render_health_markdown(health), build_alert_text(health, [], [])):
+        assert "空产出（未证实正常）" in text and "覆盖审计未完成" not in text
+    for mismatch in (dict(commit="b"*40),dict(workflow_run_id="456"),dict(github_run_attempt="2"),
+                     dict(business_status="empty_covered"),dict(business_status="success"),
+                     dict(verified_event_count=1), dict(verified_event_count=None), dict(verified_event_count=-1)):
+        result = replay(**mismatch)
+        assert result["business_status"] == "unknown"
+        assert result["delivery_status"] == "success" and result["health_status"] == "critical"
+
+
+@pytest.mark.parametrize("technical,business,count,expected", [
+    ("success", "success", 1, "success"),
+    ("success_empty", "empty_covered", 0, "empty_audited"),
+    ("partial_budget", "empty_uncovered", 0, "empty_uncovered"),
+])
+def test_compare_production_jobs_receipts_and_manifest(tmp_path, monkeypatch, technical, business, count, expected):
+    from app.industry_agent.business_status import verify_run_status
+    from app.industry_agent.production import _agent_status_evidence
+
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    day, commit, run_id = "2026-07-24", "a" * 40, "123"
+    root = tmp_path / "agent"
+    agent = dict(agent_run_id="research", workflow_run_id=run_id, commit=commit, run_date=day,
+                 technical_status=technical, coverage_audit_status="completed",
+                 verified_event_count=count, business_status=business)
+    events = root / day / "agent_events.jsonl"
+    write_json(root / day / "agent_run_report.json", agent)
+    write_jsonl(events, [{"event_id": "ev", "verification_status": "verified_primary", "agent_run_id": "research"}] * count)
+    create_manifest(root, day, commit, run_id)
+    path = tmp_path / "artifacts" / "reports" / day / "run_report.json"
+    report = _write_complete_fixture(tmp_path)
+    report.update(collection_date=day, feishu_push_status={"final_status": "success"},
+                  wecom_push_status={"final_status": "already_sent"},
+                  agent_status_evidence=_agent_status_evidence(agent, day, commit, run_id))
+    write_json(path, report)
+    jobs = [dict(run_id=123, run_attempt=1, head_sha=commit, name=name, status="completed",
+                 conclusion="success", steps=[dict(name="Run tests", conclusion="success")])
+            for name in ("build", "deploy", "notify")]
+    run = dict(id=123, run_attempt=1, event="schedule", head_branch="main", head_sha=commit)
+    health, _ = _build(tmp_path, fixture_severity="critical" if not count else "")
+    args = dict(run=run, repository="owner/repo", jobs=jobs, agent_root=root, report_path=path,
+                health=health, markdown=render_health_markdown(health))
+    assert health["business_status"] == expected
+    assert verify_run_status(**args) is True
+    for invalid in (dict(jobs=jobs[:-1]), dict(run=dict(run, head_sha="b" * 40)),
+                    dict(run=dict(run, event="workflow_dispatch")), dict(jobs=jobs + [jobs[0]]),
+                    dict(jobs=[dict(jobs[0], run_attempt=2), *jobs[1:]]),
+                    dict(health=dict(health, run=dict(health["run"], notify_expected=False)))):
+        assert verify_run_status(**dict(args, **invalid)) is None
+    assert verify_run_status(**dict(args, markdown="missing")) is False
+    assert verify_run_status(**dict(args, jobs=[*jobs[:2], dict(jobs[2], conclusion="failure")])) is False
+    write_jsonl(events, [{"event_id": "extra"}] * (count + 1))
+    create_manifest(root, day, commit, run_id)
+    assert verify_run_status(**args) is None
